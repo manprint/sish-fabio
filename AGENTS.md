@@ -22,3 +22,8 @@
 - Limiti risorse: container `--cpus 8 --memory 8g`, builder buildx `sish-ci` con cpuset 0-7. Cache Go in `~/.cache/sish-ci`.
 - `just ci-clean`: rimuove builder, cache, dist/ e docs/public (immagini conservate).
 - Versioni tool pinnate in testa al `Justfile`.
+
+## Tunnel dalle navi (Starlink/5G)
+- `BEST_PARAMETERS_FOR_SHIP.md`: config server (`force-requested-*`, `ping-client 10s/50s`), client ssh/autossh (manuale, systemd, Docker), motivazioni e limiti. Regola: `T_server (~60s) ≤ T_client (ServerAlive 15×4)`.
+- `Dockerfile.client`: Alpine + autossh + tini, `command` = soli argomenti ssh. Build: `docker build -t sish-client - < Dockerfile.client`.
+- Server di produzione: `sish.adiprint.it` (v4.1.2 = `a4fd30f`). Non toccarlo: test solo con sish locale.

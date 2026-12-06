@@ -1,0 +1,56 @@
+# syntax=docker/dockerfile:1
+#
+# Client autossh per tunnel sish da reti instabili (Starlink/5G).
+# Documentazione completa: BEST_PARAMETERS_FOR_SHIP.md
+#
+# Build (senza contesto, il Dockerfile e' autosufficiente):
+#   docker build -t sish-client:latest - < Dockerfile.client
+#
+# Il CMD/command e' la lista di argomenti ssh (host incluso).
+
+ARG ALPINE_VERSION=3.25
+FROM alpine:${ALPINE_VERSION}
+
+RUN apk add --no-cache openssh-client-default autossh tini
+
+# Default stabili: sovrascrivibili con -e / environment:
+ENV AUTOSSH_PORT=0 \
+    AUTOSSH_GATETIME=0 \
+    AUTOSSH_POLL=30 \
+    AUTOSSH_MAXSTART=-1 \
+    AUTOSSH_LOGLEVEL=6 \
+    AUTOSSH_LOGFILE=/dev/stderr \
+    SSH_KEY_FILE=/keys/id \
+    SSH_KNOWN_HOSTS_FILE=/keys/known_hosts
+
+COPY --chmod=0755 <<'EOF' /usr/local/bin/sish-client
+#!/bin/sh
+set -eu
+
+if [ "$#" -eq 0 ]; then
+    echo "uso: docker run ... sish-client <argomenti ssh> <host>" >&2
+    echo "vedi BEST_PARAMETERS_FOR_SHIP.md" >&2
+    exit 64
+fi
+
+if [ ! -r "$SSH_KEY_FILE" ]; then
+    echo "chiave privata non leggibile: $SSH_KEY_FILE (montala in sola lettura)" >&2
+    exit 66
+fi
+
+# Copia con permessi 600: ssh rifiuta chiavi leggibili da altri.
+install -d -m 700 /root/.ssh
+install -m 600 "$SSH_KEY_FILE" /root/.ssh/id_sish
+
+# known_hosts fissato (consigliato) oppure appreso al primo avvio (accept-new).
+if [ -s "$SSH_KNOWN_HOSTS_FILE" ]; then
+    install -m 600 "$SSH_KNOWN_HOSTS_FILE" /root/.ssh/known_hosts
+else
+    echo "attenzione: $SSH_KNOWN_HOSTS_FILE assente, host key accettata al primo avvio" >&2
+    touch /root/.ssh/known_hosts
+fi
+
+exec autossh -M 0 "$@"
+EOF
+
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/sish-client"]
