@@ -15,5 +15,10 @@
 - GitHub Actions disabilitate sul repo; workflow upstream (`build.yml`, `docs.yml`, `release.yml`) richiedono secret assenti.
 - `.github/dependabot.yml` rimosso: se upstream lo modifica → conflitto modify/delete, risolvere con `git rm .github/dependabot.yml`.
 
-## Build
-- Go (`go build ./...`), Docker (`Dockerfile`), docs via `Makefile`.
+## CI locale (workflow originali in container, Actions GitHub spente)
+- `just ci` = `ci-lint` (golangci-lint) → `ci-test` (go test -race) → `ci-docs` (make ssg → docs/public) → `ci-goreleaser` (snapshot → dist/) → `ci-image`.
+- `ci-image [plat=...]`: buildx multi-arch (arm/v7, arm64, amd64) caricata nel docker locale come `ghcr.io/<origin-repo>[-build-image]:{branch,tag,latest,sha}`; mai push (comandi stampati). Tree sporco → suffisso `-dirty`.
+- Ldflags: `REPOSITORY`/goreleaser puntano al module path (`github.com/antoniomika/sish`), non al repo fork, altrimenti la versione resta `dev`.
+- Limiti risorse: container `--cpus 8 --memory 8g`, builder buildx `sish-ci` con cpuset 0-7. Cache Go in `~/.cache/sish-ci`.
+- `just ci-clean`: rimuove builder, cache, dist/ e docs/public (immagini conservate).
+- Versioni tool pinnate in testa al `Justfile`.

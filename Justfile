@@ -2,6 +2,17 @@ set positional-arguments := true
 set dotenv-load := true
 set shell := ["bash", "-c"]
 
+go_image := "golang:1.27"
+lint_image := "golangci/golangci-lint:v2.15.0"
+goreleaser_image := "goreleaser/goreleaser:v2.20.5"
+registry := "ghcr.io"
+platforms := "linux/arm/v7,linux/arm64,linux/amd64"
+ci_cpus := "8"
+ci_mem := "8g"
+ci_builder := "sish-ci"
+ci_cache := env("XDG_CACHE_HOME", env("HOME") + "/.cache") + "/sish-ci"
+_drun := "docker run --rm --init --cpus " + ci_cpus + " --memory " + ci_mem + " -u \"$(id -u):$(id -g)\" -e HOME=/tmp -e GOCACHE=/cache/go-build -e GOMODCACHE=/cache/go-mod -e GOLANGCI_LINT_CACHE=/cache/golangci-lint -e GOTOOLCHAIN=local -v \"" + ci_cache + "\":/cache -v \"" + justfile_directory() + "\":/src -w /src"
+
 # List all tasks
 _default:
     @just --list
@@ -100,3 +111,99 @@ sync-upstream:
     ok "Merge completato: $(git log -1 --format='%h %s')"
     git diff --stat "$PRE" HEAD | tail -n 1 | sed 's/^/    /'
     info "main allineato a upstream (solo locale). Annullare: git reset --hard $PRE"
+
+# CI: run all original workflows locally in containers (lint, test, docs, goreleaser, image)
+ci: ci-lint ci-test ci-docs ci-goreleaser ci-image
+
+_ci-prep:
+    @mkdir -p "{{ci_cache}}/go-build" "{{ci_cache}}/go-mod" "{{ci_cache}}/golangci-lint"
+
+# CI build.yml/test: golangci-lint
+ci-lint: _ci-prep
+    {{_drun}} {{lint_image}} golangci-lint run ./...
+
+# CI build.yml/test: go test -race with coverage
+ci-test: _ci-prep
+    {{_drun}} {{go_image}} sh -c 'go test -v ./... -cover -race -coverprofile=/tmp/coverage.out && go tool cover -func=/tmp/coverage.out | tail -n 1'
+
+# CI docs.yml: build docs site into docs/public (publish to pgs skipped)
+ci-docs: _ci-prep
+    {{_drun}} {{go_image}} make ssg
+
+# CI release.yml: goreleaser snapshot into dist/ (no publish)
+ci-goreleaser: _ci-prep
+    #!/usr/bin/env bash
+    set -euo pipefail
+    MOD=$(awk '/^module /{print $2; exit}' go.mod)
+    CFG=$(mktemp); trap 'rm -f "$CFG"' EXIT
+    # ldflags must target the Go module path, not the fork repo path
+    sed -E "s#github\.com/[^/]*httpRepo[^/]*/cmd#${MOD}/cmd#g" .goreleaser.yml > "$CFG"
+    grep -q "${MOD}/cmd.Version" "$CFG" || { echo "ERRORE: patch ldflags di .goreleaser.yml fallita" >&2; exit 1; }
+    chmod 644 "$CFG"
+    {{_drun}} -v "$CFG":/goreleaser.yml:ro {{goreleaser_image}} release --snapshot --clean --parallelism 4 -f /goreleaser.yml
+    for BIN in dist/*linux_amd64*/*; do [[ -x "$BIN" ]] && { echo "--- $BIN -v"; "$BIN" -v; break; }; done; true
+
+# CI build.yml/build: multi-arch images loaded into local docker, tagged for the origin repo
+ci-image plat=platforms:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    G=$'\e[32m'; Y=$'\e[33m'; B=$'\e[1m'; N=$'\e[0m'
+    ORIGIN=$(git remote get-url origin)
+    REPO=${ORIGIN#*github.com[:/]}; REPO=${REPO%.git}; REPO=${REPO,,}
+    MOD=$(awk '/^module /{print $2; exit}' go.mod)
+    SHA=$(git rev-parse HEAD)
+    BRANCH=$(git symbolic-ref --short -q HEAD || true)
+    TAG=$(git describe --tags --exact-match --match 'v*' 2>/dev/null || true)
+    VERSION=${TAG:-${BRANCH:-${SHA:0:7}}}
+    SUFFIX=""
+    if [[ -n "$(git status --porcelain)" ]]; then
+      SUFFIX="-dirty"
+      echo "${Y}! Working tree non pulito: tag e versione con suffisso -dirty${N}"
+      git status -s | sed 's/^/    /'
+    fi
+    VERSION="${VERSION}${SUFFIX}"
+    TAGS=()
+    [[ -n "$BRANCH" ]] && TAGS+=("${BRANCH//\//-}${SUFFIX}")
+    [[ -n "$TAG" ]] && TAGS+=("${TAG}${SUFFIX}")
+    [[ -n "$TAG" && -z "$SUFFIX" ]] && TAGS+=("latest")
+    TAGS+=("${SHA}${SUFFIX}")
+    DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    LICENSE=$(head -n 1 LICENSE 2>/dev/null | awk '{print $1}')
+    DESC=$(timeout 10 gh repo view "$REPO" --json description -q .description 2>/dev/null || true)
+    LABELS=(
+      --label "org.opencontainers.image.title=${REPO#*/}"
+      --label "org.opencontainers.image.url=https://github.com/${REPO}"
+      --label "org.opencontainers.image.source=https://github.com/${REPO}"
+      --label "org.opencontainers.image.version=${VERSION}"
+      --label "org.opencontainers.image.created=${DATE}"
+      --label "org.opencontainers.image.revision=${SHA}"
+    )
+    [[ -n "$LICENSE" ]] && LABELS+=(--label "org.opencontainers.image.licenses=${LICENSE}")
+    [[ -n "$DESC" ]] && LABELS+=(--label "org.opencontainers.image.description=${DESC}")
+    ARGS=(--build-arg "DATE=${DATE}" --build-arg "VERSION=${VERSION}" --build-arg "COMMIT=${SHA}" --build-arg "REPOSITORY=${MOD#github.com/}")
+    if ! docker buildx inspect {{ci_builder}} >/dev/null 2>&1; then
+      docker buildx create --name {{ci_builder}} --driver docker-container \
+        --driver-opt "cpuset-cpus=0-$(( {{ci_cpus}} - 1 ))" --driver-opt "memory={{ci_mem}}" >/dev/null
+    fi
+    PUSH_LIST=()
+    for target in release build-image; do
+      IMG="{{registry}}/${REPO}"; [[ "$target" == "build-image" ]] && IMG="${IMG}-build-image"
+      TARGS=(); for t in "${TAGS[@]}"; do TARGS+=(-t "${IMG}:${t}"); PUSH_LIST+=("${IMG}:${t}"); done
+      echo "${B}▶ build target=${target} platforms={{plat}} → ${IMG}${N}"
+      docker buildx build --builder {{ci_builder}} --platform "{{plat}}" --target "$target" \
+        "${TARGS[@]}" "${LABELS[@]}" "${ARGS[@]}" --load .
+    done
+    echo "${B}▶ verifica versione${N}"
+    docker run --rm "{{registry}}/${REPO}:${SHA}${SUFFIX}" -v
+    docker buildx stop {{ci_builder}}
+    echo
+    echo "${G}${B}✓ Immagini pronte in locale.${N} Per pubblicarle:"
+    echo "    docker login {{registry}} -u ${REPO%%/*}"
+    for i in "${PUSH_LIST[@]}"; do echo "    docker push $i"; done
+
+# CI cleanup: remove buildx builder, CI caches and build artifacts (images are kept)
+ci-clean:
+    -docker buildx rm {{ci_builder}}
+    -chmod -R u+w "{{ci_cache}}" 2>/dev/null; rm -rf "{{ci_cache}}"
+    git clean -fdX -- dist docs/public
+    @echo "Immagini locali conservate. Rimuoverle: docker images '{{registry}}/*/*sish*'"
