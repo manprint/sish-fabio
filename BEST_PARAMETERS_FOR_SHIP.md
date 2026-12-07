@@ -1066,3 +1066,73 @@ ssh -J fabio@sish.adiprint.it:443 -p 2211 fabio@myalias
 - Nessun tunnel da tenere in piedi: ogni `ssh` apre una connessione nuova verso l'alias
   (`ssh -W myalias:2211` su sish). `myalias` lo risolve sish, non il DNS locale.
 - Richiede solo la 10.1 attiva sulla nave. Versione da `~/.ssh/config` in [§5.5](#55-lato-di-chi-usa-lalias).
+
+### 10.5 Nave: accesso con password (file `pass` + script `askpass`)
+
+Per quando la nave non ha una chiave e sul server è attivo `--authentication-password`. Tre passi,
+tutti nella stessa cartella (nell'esempio `~/Scrivania/sish`).
+
+**1. File con la password**: solo la password, su una riga.
+
+```bash
+cd ~/Scrivania/sish
+read -rs -p 'password sish: ' P && printf '%s\n' "$P" > pass && unset P
+chmod 600 pass
+```
+
+`read -rs` non mostra la password e non la lascia nella history; `printf` va bene lo stesso.
+`chmod 600` la rende leggibile solo da te.
+
+**2. Script `askpass`**: stampa il contenuto di `pass`.
+
+```bash
+cat > askpass <<'EOS'
+#!/bin/sh
+exec cat "$(dirname "$0")/pass"
+EOS
+chmod 700 askpass
+./askpass        # verifica: deve stampare la password
+```
+
+- `SSH_ASKPASS` vuole un **programma** che stampa la password, non il file che la contiene.
+  Se punta a `pass`, l'errore è `ssh_askpass: exec(…/pass): Permission denied`, seguito da
+  `Permission denied (password,publickey)` in ciclo.
+- `"$(dirname "$0")/pass"` trova `pass` accanto allo script da qualunque cartella lanci il
+  comando. Con un semplice `exec cat pass` funzionerebbe solo lanciando da `~/Scrivania/sish`.
+- Lo script viene eseguito a **ogni** (ri)connessione, quindi la password non va mai digitata.
+
+**3. Comando**
+
+```bash
+SSH_ASKPASS=$PWD/askpass SSH_ASKPASS_REQUIRE=force \
+AUTOSSH_GATETIME=0 AUTOSSH_POLL=30 AUTOSSH_MAXSTART=-1 AUTOSSH_LOGLEVEL=6 \
+autossh -M 0 -t -p 443 -l myname -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+-o NumberOfPasswordPrompts=1  -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null \
+-o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4  \
+-o ExitOnForwardFailure=yes -o ControlMaster=no -o ControlPath=none \
+-R myalias:2211:localhost:22 sish.adiprint.it
+```
+
+| Elemento | Perché |
+|---|---|
+| `SSH_ASKPASS=$PWD/askpass` | Percorso **assoluto** dello script (`$PWD` = cartella corrente al lancio). |
+| `SSH_ASKPASS_REQUIRE=force` | ssh usa lo script anche con un terminale disponibile, invece di chiedere la password a video. Richiede OpenSSH ≥ 8.4. |
+| `-M 0` | Obbligatorio: senza, il wrapper Debian aggiunge forward di monitoraggio che sish rifiuta ([§5.1](#51-variabili-autossh)). |
+| `-t` | Ctrl+C riconnette invece di chiudere ([§5.3](#53-modalità-a-in-primo-piano-ctrlc-riconnette)). In background: `-f -N` al posto di `-t`. |
+| `-l myname` | Nome utente libero: con la password sish non lo verifica, serve solo nei log. |
+| `PreferredAuthentications=password`, `PubkeyAuthentication=no` | Va dritto alla password, senza provare chiavi (dell'agent o di `~/.ssh`) che il server rifiuterebbe. |
+| `NumberOfPasswordPrompts=1` | Password sbagliata → ssh esce subito e autossh riprova, sempre più distanziato fino a 30 s. |
+| **niente** `BatchMode=yes` | Con `BatchMode=yes` ssh non usa mai la password, nemmeno tramite askpass. |
+| `UserKnownHostsFile=/dev/null` | Comodo per le prove; in produzione un `known_hosts` fissato ([§4.1](#41-opzioni-ssh)). |
+
+Varianti:
+
+- **Password nel comando invece che in un file**: lo script stampa una variabile d'ambiente.
+  ```bash
+  printf '#!/bin/sh\nprintf "%%s\\n" "$SISH_PASSWORD"\n' > askpass && chmod 700 askpass
+  ```
+  Poi aggiungi `SISH_PASSWORD='miasuperpassword'` in testa al comando (virgolette singole per i
+  caratteri speciali). La variabile non compare in `ps`.
+- **Con `sshpass`**: solo come wrapper in `AUTOSSH_PATH` (`exec sshpass -f …/pass ssh "$@"`),
+  mai `sshpass autossh …`, che fornisce la password solo alla prima connessione e poi va in loop.
+- **Docker**: `SISH_PASSWORD` nel container, senza script da creare ([§7.7](#77-autenticazione-con-password-sish_password)).
