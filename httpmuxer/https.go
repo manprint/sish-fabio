@@ -61,8 +61,15 @@ func (pL *proxyListener) acceptLoop() {
 			default:
 			}
 
+			// A listener closed elsewhere won't accept again. Ending here makes
+			// Accept report it, rather than retrying forever.
+			if utils.IsListenerClosed(err) {
+				pL.stop.Do(func() { close(pL.done) })
+				return
+			}
+
 			// Errors such as running out of file descriptors pass, so keep accepting.
-			backoff = min(max(2*backoff, 5*time.Millisecond), time.Second)
+			backoff = utils.NextAcceptBackoff(backoff)
 
 			slog.Error(
 				"error accepting https connection",

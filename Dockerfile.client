@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 #
 # Client autossh per tunnel sish da reti instabili (Starlink/5G).
-# Documentazione completa: BEST_PARAMETERS_FOR_SHIP.md
+# Documentazione completa: docs/BEST_PARAMETERS_FOR_SHIP.md
 #
 # Build (senza contesto, il Dockerfile e' autosufficiente):
 #   docker build -t sish-client:latest - < Dockerfile.client
@@ -10,7 +10,9 @@
 #
 # Autenticazione:
 #   - chiave (default): montare la chiave privata in $SSH_KEY_FILE (/keys/id)
-#   - password: impostare SISH_PASSWORD; la chiave non serve e le opzioni
+#   - password: montare un file con la password e impostare SISH_PASSWORD_FILE
+#     (consigliato: non compare in `docker inspect` ne' in /proc/1/environ),
+#     oppure impostare SISH_PASSWORD; la chiave non serve e le opzioni
 #     password vengono anteposte agli argomenti (con ssh vince il primo -o)
 
 ARG ALPINE_VERSION=3.25
@@ -31,7 +33,11 @@ ENV AUTOSSH_PORT=0 \
 # Letto da ssh a ogni (ri)connessione tramite SSH_ASKPASS.
 COPY --chmod=0755 <<'EOF' /usr/local/bin/sish-askpass
 #!/bin/sh
-printf '%s\n' "$SISH_PASSWORD"
+if [ -n "${SISH_PASSWORD_FILE:-}" ]; then
+    head -n 1 "$SISH_PASSWORD_FILE"
+else
+    printf '%s\n' "$SISH_PASSWORD"
+fi
 EOF
 
 COPY --chmod=0755 <<'EOF' /usr/local/bin/sish-client
@@ -40,14 +46,19 @@ set -eu
 
 if [ "$#" -eq 0 ]; then
     echo "uso: docker run ... sish-client <argomenti ssh> <host>" >&2
-    echo "vedi BEST_PARAMETERS_FOR_SHIP.md" >&2
+    echo "vedi docs/BEST_PARAMETERS_FOR_SHIP.md" >&2
     exit 64
 fi
 
 install -d -m 700 /root/.ssh
 
-if [ -n "${SISH_PASSWORD:-}" ]; then
-    echo "autenticazione: password (SISH_PASSWORD)" >&2
+if [ -n "${SISH_PASSWORD_FILE:-}" ] && [ ! -r "$SISH_PASSWORD_FILE" ]; then
+    echo "SISH_PASSWORD_FILE non leggibile: $SISH_PASSWORD_FILE" >&2
+    exit 66
+fi
+
+if [ -n "${SISH_PASSWORD_FILE:-}" ] || [ -n "${SISH_PASSWORD:-}" ]; then
+    echo "autenticazione: password (${SISH_PASSWORD_FILE:-SISH_PASSWORD})" >&2
     export SSH_ASKPASS=/usr/local/bin/sish-askpass SSH_ASKPASS_REQUIRE=force
     set -- -o BatchMode=no -o PreferredAuthentications=password \
         -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 "$@"
@@ -56,7 +67,7 @@ elif [ -r "$SSH_KEY_FILE" ]; then
     # Copia con permessi 600: ssh rifiuta chiavi leggibili da altri.
     install -m 600 "$SSH_KEY_FILE" /root/.ssh/id_sish
 else
-    echo "nessuna autenticazione: monta la chiave in $SSH_KEY_FILE oppure imposta SISH_PASSWORD" >&2
+    echo "nessuna autenticazione: monta la chiave in $SSH_KEY_FILE oppure imposta SISH_PASSWORD_FILE o SISH_PASSWORD" >&2
     exit 66
 fi
 

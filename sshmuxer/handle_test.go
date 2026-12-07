@@ -35,10 +35,18 @@ func TestMain(m *testing.M) {
 	viper.Set("authentication", false)
 	viper.Set("domain", "localhost")
 	viper.Set("bind-random-subdomains", false)
-	viper.Set("cleanup-unauthed", false)
+	// Every test connection logs in well within the timeout, so the timer
+	// has to be stopped for them to survive it (see TestUnauthedTimeout).
+	viper.Set("cleanup-unauthed", true)
+	viper.Set("cleanup-unauthed-timeout", unauthedTimeout)
+	// Port 0 forwards must still work when requested ports are forced and
+	// picked from a range (see TestForceRequestedPortsAllowsPortZero).
+	viper.Set("force-requested-ports", true)
+	viper.Set("port-bind-range", "30000-60000")
 	viper.Set("ping-client", false)
 	viper.Set("idle-connection", false)
 	viper.Set("welcome-message", "welcome")
+	viper.Set("session-options-timeout", time.Second)
 
 	utils.Setup()
 

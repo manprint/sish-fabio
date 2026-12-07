@@ -19,15 +19,10 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// SSHConnection handles state for a SSHConnection. It wraps an ssh.ServerConn
-// and allows us to pass other state around the application.
-type SSHConnection struct {
-	SSHConn                *ssh.ServerConn
-	Listeners              *syncmap.Map[string, net.Listener]
-	Closed                 *sync.Once
-	Close                  chan bool
-	Exec                   chan bool
-	Messages               chan string
+// SessionOptions are the per connection options a client sets with its exec
+// request. They are published as a whole and never changed afterwards, so a
+// reader sees either the previous set or the new one.
+type SessionOptions struct {
 	ProxyProto             byte
 	HostHeader             string
 	StripPath              bool
@@ -38,14 +33,57 @@ type SSHConnection struct {
 	TCPAliasesAllowedUsers []string
 	AutoClose              bool
 	ForceHTTPS             bool
-	Session                chan bool
-	CleanupHandler         bool
-	SetupLock              *sync.Mutex
 	Deadline               *time.Time
-	ConnectedAt            time.Time
-	JSONLogs               atomic.Bool
-	sessionOnce            sync.Once
-	execOnce               sync.Once
+}
+
+// DefaultSessionOptions returns the options of a client that has not set any.
+func DefaultSessionOptions(pubKeyFingerprint string) SessionOptions {
+	return SessionOptions{
+		StripPath:              viper.GetBool("strip-http-path"),
+		TCPAliasesAllowedUsers: []string{pubKeyFingerprint},
+	}
+}
+
+// MessageBufferSize is how many messages for the client Messages should hold.
+// It lets logging go on while the client is slow to read its session.
+const MessageBufferSize = 256
+
+// blockingSendTimeout bounds how long SendMessage waits with block set before
+// it drops the message.
+var blockingSendTimeout = 5 * time.Second
+
+// SSHConnection handles state for a SSHConnection. It wraps an ssh.ServerConn
+// and allows us to pass other state around the application.
+type SSHConnection struct {
+	SSHConn        *ssh.ServerConn
+	Listeners      *syncmap.Map[string, net.Listener]
+	Closed         *sync.Once
+	Close          chan bool
+	Exec           chan bool
+	Messages       chan string
+	Session        chan bool
+	CleanupHandler bool
+	SetupLock      *sync.Mutex
+	ConnectedAt    time.Time
+	JSONLogs       atomic.Bool
+	sessionOnce    sync.Once
+	execOnce       sync.Once
+	options        atomic.Pointer[SessionOptions]
+	droppedLogs    atomic.Uint64
+}
+
+// Options returns the connection's current session options.
+func (s *SSHConnection) Options() SessionOptions {
+	if o := s.options.Load(); o != nil {
+		return *o
+	}
+
+	return DefaultSessionOptions("")
+}
+
+// SetOptions publishes a new set of session options.
+func (s *SSHConnection) SetOptions(o SessionOptions) {
+	s.options.Store(&o)
 }
 
 // OpenSession closes Session to mark the connection's session as open. A
@@ -67,8 +105,10 @@ func (s *SSHConnection) ExecReceived() {
 }
 
 // SendMessage sends a console message to the connection. If block is true, it
-// will block until the message is sent. If it is false, it will try to send the
-// message 5 times, waiting 100ms each time.
+// waits up to blockingSendTimeout for room in Messages. If it is false, it
+// will try to send the message 5 times, waiting 100ms each time. A message
+// that can't be sent is dropped: a client that doesn't read its session must
+// not hold up the tunnels or the requests of the connection.
 func (s *SSHConnection) SendMessage(message string, block bool) {
 	if s.JSONLogs.Load() {
 		message = strings.TrimSuffix(message, "\r\n")
@@ -78,7 +118,20 @@ func (s *SSHConnection) SendMessage(message string, block bool) {
 	if block {
 		select {
 		case s.Messages <- message:
+			return
 		case <-s.Close:
+			return
+		default:
+		}
+
+		timer := time.NewTimer(blockingSendTimeout)
+		defer timer.Stop()
+
+		select {
+		case s.Messages <- message:
+		case <-s.Close:
+		case <-timer.C:
+			s.dropMessage()
 		}
 		return
 	}
@@ -94,6 +147,38 @@ func (s *SSHConnection) SendMessage(message string, block bool) {
 			i++
 		}
 	}
+
+	s.dropMessage()
+}
+
+// TrySendMessage sends a console message to the connection only if Messages
+// has room for it right away, and drops it otherwise.
+func (s *SSHConnection) TrySendMessage(message string) {
+	if s.JSONLogs.Load() {
+		message = strings.TrimSuffix(message, "\r\n")
+	}
+
+	select {
+	case s.Messages <- message:
+	default:
+		s.dropMessage()
+	}
+}
+
+// dropMessage counts a message the client did not get and logs the first one
+// and then every 1000th.
+func (s *SSHConnection) dropMessage() {
+	if n := s.droppedLogs.Add(1); n%1000 == 1 && s.SSHConn != nil {
+		s.Logger().Warn(
+			"dropped messages for client that is not reading its session",
+			"dropped", n,
+		)
+	}
+}
+
+// DroppedMessages returns how many messages for the client were dropped.
+func (s *SSHConnection) DroppedMessages() uint64 {
+	return s.droppedLogs.Load()
 }
 
 // FormatLog returns text for the client, or a JSON record of msg and args
@@ -117,23 +202,31 @@ func (s *SSHConnection) FormatLog(level slog.Level, text, msg string, args ...an
 	return strings.TrimSuffix(buf.String(), "\n") + "\r\n"
 }
 
-// SendLog sends a message formatted by FormatLog to the client, blocking until
-// it is sent.
+// SendLog sends a message formatted by FormatLog to the client, waiting a
+// bounded time for it to be taken (see SendMessage).
 func (s *SSHConnection) SendLog(level slog.Level, text, msg string, args ...any) {
 	if message := s.FormatLog(level, text, msg, args...); message != "" {
 		s.SendMessage(message, true)
 	}
 }
 
+// TrySendLog is SendLog for messages on the path of visitor traffic: it never
+// waits, and drops the message if the client is behind.
+func (s *SSHConnection) TrySendLog(level slog.Level, text, msg string, args ...any) {
+	if message := s.FormatLog(level, text, msg, args...); message != "" {
+		s.TrySendMessage(message)
+	}
+}
+
 // SendConnection sends the client text about a visitor connection, or its
-// event as a JSON record.
+// event as a JSON record. It never waits (see TrySendLog).
 func (s *SSHConnection) SendConnection(text string, ev ConnectionEvent) {
-	s.SendLog(slog.LevelInfo, text, "accepted connection", ev.attrs()...)
+	s.TrySendLog(slog.LevelInfo, text, "accepted connection", ev.attrs()...)
 }
 
 // ListenerCount returns the number of current active listeners on this connection.
 func (s *SSHConnection) ListenerCount() int {
-	if s.LocalForward {
+	if s.Options().LocalForward {
 		return -1
 	}
 
@@ -160,7 +253,7 @@ func (s *SSHConnection) CleanUp(state *State) {
 			)
 		}
 
-		state.SSHConnections.Delete(s.SSHConn.RemoteAddr().String())
+		state.RemoveSSHConnection(s)
 		s.Logger().Info("closed SSH connection")
 	})
 }
@@ -205,6 +298,15 @@ func (conn *TeeConn) Write(p []byte) (int, error) {
 // Close is a shim function to fit net.Conn.
 func (conn *TeeConn) Close() error {
 	return conn.Conn.Close()
+}
+
+// CloseWrite half-closes the underlying connection, if it supports that.
+func (conn *TeeConn) CloseWrite() error {
+	if cw, ok := conn.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+
+	return errors.ErrUnsupported
 }
 
 // LocalAddr is a shim function to fit net.Conn.
@@ -311,25 +413,52 @@ func (i IdleTimeoutConn) Write(buf []byte) (int, error) {
 	return i.Conn.Write(buf)
 }
 
-// CopyBoth copies betwen a reader and writer and will cleanup each.
+// closeWrite half-closes c if it, or the connection it wraps (such as a PROXY
+// protocol connection), supports that.
+func closeWrite(c any) error {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+
+	if raw, ok := c.(interface{ Raw() net.Conn }); ok {
+		if cw, ok := raw.Raw().(interface{ CloseWrite() error }); ok {
+			return cw.CloseWrite()
+		}
+	}
+
+	return errors.ErrUnsupported
+}
+
+// CopyBoth copies between a reader and writer in both directions and closes
+// both once the copies end. A direction that reaches EOF half-closes its
+// destination when it can (CloseWrite, an SSH channel EOF), so the other
+// direction can still deliver, for example, the response to a request whose
+// sender closed its side. Without half-close support, or after an error, both
+// are closed at once. Like OpenSSH's own forwards, a half-closed connection
+// stays open until the other side finishes too, or idle-connection-timeout
+// passes if idle-connection is on.
 func CopyBoth(writer net.Conn, reader io.ReadWriteCloser) {
+	var closeOnce sync.Once
+
 	// Either side may already be closed by the time the copy ends.
 	closeBoth := func() {
-		err := reader.Close()
-		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-			slog.Error(
-				"error closing reader",
-				"err", err,
-			)
-		}
+		closeOnce.Do(func() {
+			err := reader.Close()
+			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				slog.Error(
+					"error closing reader",
+					"err", err,
+				)
+			}
 
-		err = writer.Close()
-		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-			slog.Error(
-				"error closing writer",
-				"err", err,
-			)
-		}
+			err = writer.Close()
+			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				slog.Error(
+					"error closing writer",
+					"err", err,
+				)
+			}
+		})
 	}
 
 	var tcon io.ReadWriter
@@ -342,30 +471,36 @@ func CopyBoth(writer net.Conn, reader io.ReadWriteCloser) {
 		tcon = writer
 	}
 
-	copyToReader := func() {
-		_, err := io.Copy(reader, tcon)
+	// pipe copies src to dst, and at EOF passes the EOF on to dst.
+	pipe := func(dst io.Writer, dstCloser any, src io.Reader, direction string) {
+		_, err := io.Copy(dst, src)
 		if err != nil {
 			slog.Debug(
-				"error copying to reader",
+				"error copying",
+				"direction", direction,
 				"err", err,
 			)
+
+			closeBoth()
+			return
+		}
+
+		if closeWrite(dstCloser) == nil {
+			return
 		}
 
 		closeBoth()
 	}
 
-	copyToWriter := func() {
-		_, err := io.Copy(tcon, reader)
-		if err != nil {
-			slog.Debug(
-				"error copying to writer",
-				"err", err,
-			)
-		}
+	done := make(chan struct{})
 
-		closeBoth()
-	}
+	go func() {
+		defer close(done)
+		pipe(reader, reader, tcon, "to reader")
+	}()
 
-	go copyToReader()
-	copyToWriter()
+	pipe(tcon, writer, reader, "to writer")
+	<-done
+
+	closeBoth()
 }

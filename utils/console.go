@@ -2,7 +2,11 @@ package utils
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -76,6 +80,7 @@ type WebConsole struct {
 	// basic auth password that route keys carry.
 	routeIDs   map[string]string
 	routesByID map[string]string
+	routeIDKey []byte
 
 	// routeOwners is the holder each route belongs to, so traffic a previous
 	// binding of the same route serves late doesn't reach the next one's console.
@@ -101,7 +106,10 @@ func NewWebConsole() *WebConsole {
 		routeOwners:  map[string]*HTTPHolder{},
 		history:      map[string][]*consoleRecord{},
 		historyBytes: map[string]int{},
+		routeIDKey:   make([]byte, 32),
 	}
+
+	_, _ = rand.Read(c.routeIDKey)
 
 	// Ids keep increasing across restarts so a reconnecting page doesn't drop new requests as already seen.
 	c.requestID.Store(uint64(time.Now().UnixMicro()))
@@ -505,10 +513,20 @@ func (c *WebConsole) AddRoute(route string, token string, owner *HTTPHolder) {
 	c.routeOwners[route] = owner
 
 	if _, ok := c.routeIDs[route]; !ok {
-		id := RandomString(20)
+		id := c.routeIDFor(route)
 		c.routeIDs[route] = id
 		c.routesByID[id] = route
 	}
+}
+
+// routeIDFor returns the id of a route. It depends only on the route, so a
+// client that reconnects gets the same admin console URL back. It is keyed,
+// so it tells nothing about the route, such as its basic auth password.
+func (c *WebConsole) routeIDFor(route string) string {
+	mac := hmac.New(sha256.New, c.routeIDKey)
+	_, _ = mac.Write([]byte(route))
+
+	return hex.EncodeToString(mac.Sum(nil))[:20]
 }
 
 // RouteID returns the id admin console URLs use for a route.

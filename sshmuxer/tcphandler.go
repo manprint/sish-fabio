@@ -24,8 +24,9 @@ func handleTCPListener(check *channelForwardMsg, bindPort uint32, requestMessage
 		return nil, nil, "", nil, "", "", err
 	}
 
-	if tcpPort != bindPort && viper.GetBool("force-requested-ports") {
-		return nil, nil, "", nil, "", "", fmt.Errorf("error assigning requested port to tunnel")
+	// Port 0 asks for any port, so there is no requested port to force.
+	if bindPort != 0 && tcpPort != bindPort && viper.GetBool("force-requested-ports") {
+		return nil, nil, "", nil, "", "", fmt.Errorf("requested port %d is not available", bindPort)
 	}
 
 	var balancer *roundrobin.RoundRobin
@@ -74,10 +75,10 @@ func handleTCPListener(check *channelForwardMsg, bindPort uint32, requestMessage
 			TCPHost:        tcpAddr,
 			SSHConnections: syncmap.New[string, *utils.SSHConnection](),
 			Balancers:      syncmap.New[string, *roundrobin.RoundRobin](),
-			SNIProxy:       sshConn.SNIProxy,
+			SNIProxy:       sshConn.Options().SNIProxy,
 		}
 
-		if sshConn.SNIProxy {
+		if sshConn.Options().SNIProxy {
 			balancerName = check.Addr
 		}
 

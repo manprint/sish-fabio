@@ -121,8 +121,6 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 	}()
 
 	go func() {
-		sshConn.StripPath = viper.GetBool("strip-http-path")
-
 		for req := range requests {
 			switch req.Type {
 			case "shell":
@@ -164,14 +162,17 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 
 				sendWelcome()
 
-				for _, commandFlag := range commandFlags {
-					commandFlagParts := strings.Split(commandFlag, commandSplitter)
+				// The options are built on a copy and published at once: forwards
+				// may already be serving requests that read them.
+				opts := sshConn.Options()
+				lateBindOptions := []string{}
 
-					if len(commandFlagParts) < 2 {
+				for _, commandFlag := range commandFlags {
+					// Only the first separator splits, so values can hold it.
+					command, param, ok := strings.Cut(commandFlag, commandSplitter)
+					if !ok {
 						continue
 					}
-
-					command, param := commandFlagParts[0], commandFlagParts[1]
 
 					switch command {
 					case proxyProtocolPrefix:
@@ -180,30 +181,30 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 						if !viper.GetBool("proxy-protocol") {
 							break
 						}
-						sshConn.ProxyProto = getProxyProtoVersion(param)
-						if sshConn.ProxyProto != 0 {
+						opts.ProxyProto = getProxyProtoVersion(param)
+						if opts.ProxyProto != 0 {
 							sshConn.SendLog(
 								slog.LevelInfo,
-								fmt.Sprintf("Proxy protocol enabled for TCP connections. Using protocol version %d", int(sshConn.ProxyProto)),
+								fmt.Sprintf("Proxy protocol enabled for TCP connections. Using protocol version %d", int(opts.ProxyProto)),
 								"option set",
 								"option", proxyProtocolPrefix,
-								"value", int(sshConn.ProxyProto),
+								"value", int(opts.ProxyProto),
 							)
 						}
 					case hostHeaderPrefix:
 						if !viper.GetBool("rewrite-host-header") {
 							break
 						}
-						sshConn.HostHeader = param
+						opts.HostHeader = param
 						sshConn.SendLog(
 							slog.LevelInfo,
-							fmt.Sprintf("Using host header %s for HTTP handlers", sshConn.HostHeader),
+							fmt.Sprintf("Using host header %s for HTTP handlers", opts.HostHeader),
 							"option set",
 							"option", hostHeaderPrefix,
-							"value", sshConn.HostHeader,
+							"value", opts.HostHeader,
 						)
 					case stripPathPrefix:
-						if !sshConn.StripPath {
+						if !opts.StripPath {
 							break
 						}
 
@@ -215,20 +216,22 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 								"err", err,
 							)
 						} else {
-							sshConn.StripPath = nstripPath
+							opts.StripPath = nstripPath
 						}
 
 						sshConn.SendLog(
 							slog.LevelInfo,
-							fmt.Sprintf("Strip path for HTTP handlers set to: %t", sshConn.StripPath),
+							fmt.Sprintf("Strip path for HTTP handlers set to: %t", opts.StripPath),
 							"option set",
 							"option", stripPathPrefix,
-							"value", sshConn.StripPath,
+							"value", opts.StripPath,
 						)
 					case sniProxyPrefix:
 						if !viper.GetBool("sni-proxy") {
 							break
 						}
+
+						lateBindOptions = append(lateBindOptions, command)
 
 						sniProxy, err := strconv.ParseBool(param)
 
@@ -239,19 +242,21 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 							)
 						}
 
-						sshConn.SNIProxy = sniProxy
+						opts.SNIProxy = sniProxy
 
 						sshConn.SendLog(
 							slog.LevelInfo,
-							fmt.Sprintf("SNI proxy for TCP forwards set to: %t", sshConn.SNIProxy),
+							fmt.Sprintf("SNI proxy for TCP forwards set to: %t", opts.SNIProxy),
 							"option set",
 							"option", sniProxyPrefix,
-							"value", sshConn.SNIProxy,
+							"value", opts.SNIProxy,
 						)
 					case tcpAddressPrefix:
 						if viper.GetBool("force-tcp-address") {
 							break
 						}
+
+						lateBindOptions = append(lateBindOptions, command)
 
 						// Anything else would reach the listener as a network or address list.
 						if param != "localhost" && net.ParseIP(param) == nil {
@@ -265,19 +270,21 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 							break
 						}
 
-						sshConn.TCPAddress = param
+						opts.TCPAddress = param
 
 						sshConn.SendLog(
 							slog.LevelInfo,
-							fmt.Sprintf("TCP address for TCP forwards set to: %s", sshConn.TCPAddress),
+							fmt.Sprintf("TCP address for TCP forwards set to: %s", opts.TCPAddress),
 							"option set",
 							"option", tcpAddressPrefix,
-							"value", sshConn.TCPAddress,
+							"value", opts.TCPAddress,
 						)
 					case tcpAliasPrefix:
 						if !viper.GetBool("tcp-aliases") {
 							break
 						}
+
+						lateBindOptions = append(lateBindOptions, command)
 
 						tcpAlias, err := strconv.ParseBool(param)
 
@@ -288,14 +295,14 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 							)
 						}
 
-						sshConn.TCPAlias = tcpAlias
+						opts.TCPAlias = tcpAlias
 
 						sshConn.SendLog(
 							slog.LevelInfo,
-							fmt.Sprintf("TCP alias for TCP forwards set to: %t", sshConn.TCPAlias),
+							fmt.Sprintf("TCP alias for TCP forwards set to: %t", opts.TCPAlias),
 							"option set",
 							"option", tcpAliasPrefix,
-							"value", sshConn.TCPAlias,
+							"value", opts.TCPAlias,
 						)
 					case autoClosePrefix:
 						autoClose, err := strconv.ParseBool(param)
@@ -307,14 +314,14 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 							)
 						}
 
-						sshConn.AutoClose = autoClose
+						opts.AutoClose = autoClose
 
 						sshConn.SendLog(
 							slog.LevelInfo,
-							fmt.Sprintf("Auto close for connection set to: %t", sshConn.AutoClose),
+							fmt.Sprintf("Auto close for connection set to: %t", opts.AutoClose),
 							"option set",
 							"option", autoClosePrefix,
-							"value", sshConn.AutoClose,
+							"value", opts.AutoClose,
 						)
 					case forceHTTPSPrefix:
 						if !viper.GetBool("force-https") {
@@ -328,13 +335,13 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 								"err", err,
 							)
 						}
-						sshConn.ForceHTTPS = forceHTTPS
+						opts.ForceHTTPS = forceHTTPS
 						sshConn.SendLog(
 							slog.LevelInfo,
-							fmt.Sprintf("Force https for connection set to: %t", sshConn.ForceHTTPS),
+							fmt.Sprintf("Force https for connection set to: %t", opts.ForceHTTPS),
 							"option set",
 							"option", forceHTTPSPrefix,
-							"value", sshConn.ForceHTTPS,
+							"value", opts.ForceHTTPS,
 						)
 					case localForwardPrefix:
 						localForward, err := strconv.ParseBool(param)
@@ -346,14 +353,14 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 							)
 						}
 
-						sshConn.LocalForward = localForward
+						opts.LocalForward = localForward
 
 						sshConn.SendLog(
 							slog.LevelInfo,
-							fmt.Sprintf("Connection used for local forwards set to: %t", sshConn.LocalForward),
+							fmt.Sprintf("Connection used for local forwards set to: %t", opts.LocalForward),
 							"option set",
 							"option", localForwardPrefix,
-							"value", sshConn.LocalForward,
+							"value", opts.LocalForward,
 						)
 					case tcpAliasesAllowedUsersPrefix:
 						if !viper.GetBool("tcp-aliases-allowed-users") {
@@ -373,11 +380,11 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 							}
 						}
 
-						sshConn.TCPAliasesAllowedUsers = fingerPrints
+						opts.TCPAliasesAllowedUsers = fingerPrints
 
-						printKeys := fingerPrints
+						printKeys := slices.Clone(fingerPrints)
 						if connPubKey != "" {
-							sshConn.TCPAliasesAllowedUsers = append(sshConn.TCPAliasesAllowedUsers, connPubKey)
+							opts.TCPAliasesAllowedUsers = append(slices.Clone(fingerPrints), connPubKey)
 							printKeys = slices.Insert(printKeys, 0, fmt.Sprintf("%s (self)", connPubKey))
 						}
 
@@ -386,7 +393,7 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 							fmt.Sprintf("Allowed users for TCP Aliases set to: %s", strings.Join(printKeys, ", ")),
 							"option set",
 							"option", tcpAliasesAllowedUsersPrefix,
-							"value", sshConn.TCPAliasesAllowedUsers,
+							"value", opts.TCPAliasesAllowedUsers,
 						)
 					case logFormatPrefix:
 						logFormat := "text"
@@ -412,15 +419,27 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 							break
 						}
 
-						sshConn.Deadline = &deadline
+						opts.Deadline = &deadline
 						sshConn.SendLog(
 							slog.LevelInfo,
-							fmt.Sprintf("Deadline for connection set to: %s", sshConn.Deadline.UTC().Format("2006-01-02 15:04:05")),
+							fmt.Sprintf("Deadline for connection set to: %s", opts.Deadline.UTC().Format("2006-01-02 15:04:05")),
 							"option set",
 							"option", deadlinePrefix,
-							"value", sshConn.Deadline.UTC(),
+							"value", opts.Deadline.UTC(),
 						)
 					}
+				}
+
+				sshConn.SetOptions(opts)
+
+				// Options read when a forward is bound only reach forwards bound from now on.
+				if len(lateBindOptions) > 0 && sshConn.ListenerCount() != 0 {
+					sshConn.SendLog(
+						slog.LevelWarn,
+						fmt.Sprintf("Options %s arrived after forwards were set up. They only apply to new forwards.", strings.Join(lateBindOptions, ", ")),
+						"late options",
+						"options", lateBindOptions,
+					)
 				}
 
 				err := req.Reply(true, nil)
@@ -452,52 +471,50 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 	}()
 }
 
-// handleAlias is used when handling a SSH connection to attach to an alias listener.
+// handleAlias is used when handling a SSH connection to attach to an alias
+// listener. A connection that can't be made is refused on its own: the
+// client's other channels and forwards stay up.
 func handleAlias(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, state *utils.State) {
-	connection, requests, err := newChannel.Accept()
-	if err != nil {
-		sshConn.CleanUp(state)
-		return
-	}
-
-	go ssh.DiscardRequests(requests)
-
+	// The allowed users of the alias come from its owner's exec options.
 	select {
 	case <-sshConn.Exec:
-	case <-time.After(1 * time.Second):
-		break
+	case <-sshConn.Close:
+		return
+	case <-time.After(viper.GetDuration("session-options-timeout")):
 	}
 
-	slog.Debug(
-		"handling alias connection",
-		"connection", connection,
-	)
+	reject := func(reason ssh.RejectionReason, message string) {
+		if err := newChannel.Reject(reason, message); err != nil {
+			slog.Debug(
+				"error rejecting alias channel",
+				"err", err,
+			)
+		}
+	}
 
 	check := &forwardedTCPPayload{}
-	err = ssh.Unmarshal(newChannel.ExtraData(), check)
+	err := ssh.Unmarshal(newChannel.ExtraData(), check)
 	if err != nil {
 		slog.Error(
 			"error unmarshaling information",
 			"err", err,
 		)
-		sshConn.CleanUp(state)
+		reject(ssh.ConnectionFailed, "invalid direct-tcpip request")
 		return
 	}
 
 	check.Addr = strings.ToLower(check.Addr)
 
 	tcpAliasToConnect := fmt.Sprintf("%s:%d", check.Addr, check.Port)
-	loc, ok := state.AliasListeners.Load(tcpAliasToConnect)
+	aH, ok := state.AliasListeners.Load(tcpAliasToConnect)
 	if !ok {
-		slog.Error(
+		sshConn.Logger().Info(
 			"unable to load tcp alias",
-			"ok", ok,
+			"alias", tcpAliasToConnect,
 		)
-		sshConn.CleanUp(state)
+		reject(ssh.ConnectionFailed, fmt.Sprintf("tcp alias %s not found", tcpAliasToConnect))
 		return
 	}
-
-	aH := loc
 
 	pubKeyFingerprint := ""
 
@@ -509,18 +526,46 @@ func handleAlias(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, state 
 
 	aliasAddr, err := selectAliasBackend(aH, pubKeyFingerprint, viper.GetBool("tcp-aliases-allowed-users"))
 	if errors.Is(err, errAliasNotAllowed) {
-		slog.Info("connection not allowed because fingerprint is not found in allowed list")
-		sshConn.CleanUp(state)
+		sshConn.Logger().Info(
+			"connection not allowed because fingerprint is not found in allowed list",
+			"alias", tcpAliasToConnect,
+		)
+		reject(ssh.Prohibited, fmt.Sprintf("not allowed to connect to tcp alias %s", tcpAliasToConnect))
 		return
 	}
 	if err != nil {
-		slog.Error(
+		sshConn.Logger().Error(
 			"error selecting next server",
+			"alias", tcpAliasToConnect,
 			"err", err,
 		)
-		sshConn.CleanUp(state)
+		reject(ssh.ConnectionFailed, fmt.Sprintf("tcp alias %s has no backend", tcpAliasToConnect))
 		return
 	}
+
+	conn, err := net.Dial("unix", aliasAddr)
+	if err != nil {
+		sshConn.Logger().Error(
+			"error connecting to alias",
+			"alias", tcpAliasToConnect,
+			"err", err,
+		)
+		reject(ssh.ConnectionFailed, fmt.Sprintf("unable to connect to tcp alias %s", tcpAliasToConnect))
+		return
+	}
+
+	connection, requests, err := newChannel.Accept()
+	if err != nil {
+		_ = conn.Close()
+		return
+	}
+
+	go ssh.DiscardRequests(requests)
+
+	slog.Debug(
+		"handling alias connection",
+		"connection", connection,
+	)
 
 	connString := sshConn.SSHConn.RemoteAddr().String()
 	if pubKeyFingerprint != "" {
@@ -545,19 +590,9 @@ func handleAlias(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, state 
 			owner.SendConnection(logLine, ev)
 		}
 
-		if sshConn.LocalForward {
+		if sshConn.Options().LocalForward {
 			sshConn.SendConnection(logLine, ev)
 		}
-	}
-
-	conn, err := net.Dial("unix", aliasAddr)
-	if err != nil {
-		slog.Error(
-			"error connecting to alias",
-			"err", err,
-		)
-		sshConn.CleanUp(state)
-		return
 	}
 
 	utils.CopyBoth(conn, connection)

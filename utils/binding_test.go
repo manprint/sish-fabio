@@ -446,7 +446,7 @@ func TestGetOpenPortSNIUsesSessionAddress(t *testing.T) {
 	})
 
 	sshConn := newTestSSHConnection()
-	sshConn.TCPAddress = "127.0.0.2"
+	sshConn.SetOptions(SessionOptions{TCPAddress: "127.0.0.2"})
 
 	for _, requested := range []string{"unix:///tmp/sish-test.sock", "app,tcp://0.0.0.0", "app"} {
 		listenAddr, _, _, err := GetOpenPort(requested, 443, NewState(), sshConn, true)
@@ -455,7 +455,7 @@ func TestGetOpenPortSNIUsesSessionAddress(t *testing.T) {
 		}
 	}
 
-	sshConn.TCPAddress = "unix:///tmp/sish-test.sock"
+	sshConn.SetOptions(SessionOptions{TCPAddress: "unix:///tmp/sish-test.sock"})
 	if _, _, _, err := GetOpenPort("app", 443, NewState(), sshConn, true); err == nil {
 		t.Error("a unix tcp address was accepted")
 	}

@@ -4,7 +4,6 @@ go 1.27
 
 require (
 	github.com/andybalholm/brotli v1.3.0
-	github.com/antoniomika/multilistener v0.0.0-20240307222635-f0dc097d8acc
 	github.com/antoniomika/syncmap v1.0.0
 	github.com/caddyserver/certmagic v0.25.6
 	github.com/fsnotify/fsnotify v1.10.1

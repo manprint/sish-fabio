@@ -26,7 +26,7 @@ func inspectWebSocket(state *utils.State, hostname string, reqBody []byte, c *gi
 
 	data := requestData(c, hostname, reqBody)
 	data["websocket"] = true
-	data["responseHeaders"] = response.Header
+	data["responseHeaders"] = redactHeaders(response.Header)
 	data["responseBody"] = ""
 	data["responseCode"] = response.StatusCode
 	data["responseStatus"] = fmt.Sprintf("%d %s", response.StatusCode, http.StatusText(response.StatusCode))
@@ -45,7 +45,7 @@ func inspectWebSocket(state *utils.State, hostname string, reqBody []byte, c *gi
 		state.Console.BroadcastEvent(currentListener, id, fields)
 	}
 
-	response.Body = wsinspect.NewConn(backend, response.Header, viper.GetInt("service-console-max-content-length"), wsinspect.Handler{
+	response.Body = wsinspect.NewConn(backend, response.Header, int(consoleDecodeLimit(viper.GetInt64("service-console-max-content-length"))), wsinspect.Handler{
 		Message: func(dir wsinspect.Direction, m wsinspect.Message) {
 			fields := map[string]any{
 				"direction":  dir,

@@ -52,10 +52,11 @@ Flags:
       --bind-root-domain                                        Allow binding the root domain when accepting an HTTP listener
       --bind-wildcards                                          Allow binding wildcards when accepting an HTTP listener
       --cleanup-unauthed                                        Cleanup unauthed SSH connections after a set timeout (default true)
-      --cleanup-unauthed-timeout duration                       Duration to wait before cleaning up an unauthed connection (default 5s)
+      --cleanup-unauthed-timeout duration                       Duration a client has to finish the SSH handshake and authenticate before its connection is closed (default 30s)
       --cleanup-unbound                                         Cleanup unbound (unforwarded) SSH connections after a set timeout
       --cleanup-unbound-timeout duration                        Duration to wait before cleaning up an unbound (unforwarded) connection (default 5s)
-  -c, --config string                                           Config file (default "config.yml")
+  -c, --config string                                           Config file. sish exits if a config file passed here, or the default one if it exists, can't be read (default "config.yml")
+      --config-watch                                            Reload the config file when it changes. Only values read while running pick up the change, and a reload races with requests reading the config
       --debug                                                   Enable debugging information
       --debug-interval duration                                 Duration to wait between each debug loop output if debug is true (default 2s)
   -d, --domain string                                           The root domain for HTTP(S) multiplexing that will be appended to subdomains (default "ssi.sh")
@@ -68,6 +69,9 @@ Flags:
       --geodb                                                   Use a geodb to verify country IP address association for IP filtering
   -h, --help                                                    help for sish
   -i, --http-address string                                     The address to listen for HTTP connections (default "localhost:80")
+      --http-backend-idle-timeout duration                      Duration an idle connection to a tunnel's HTTP backend is kept for reuse. Keep it below the backend's keep-alive timeout, or requests sent as the backend closes the connection fail with a 502. 0 keeps them forever (default 4s)
+      --http-backend-max-conns int                              The max number of connections, each an SSH channel, open at once to one tunnel's HTTP backend. Others wait for one to be free. 0 is unlimited
+      --http-backend-response-header-timeout duration           Duration to wait for the response headers from a tunnel's HTTP backend before answering 502. 0 waits until the visitor gives up
       --http-idle-timeout duration                              Duration to keep an idle HTTP keep-alive connection from a visitor open. 0 keeps it open forever (default 2m0s)
       --http-load-balancer                                      Enable the HTTP load balancer (multiple clients can bind the same domain)
       --http-port-override int                                  The port to use for http command output. This does not affect ports used for connecting, it's for cosmetic use only
@@ -103,17 +107,18 @@ Flags:
       --ping-client                                             Send ping requests to the underlying SSH client.
                                                                 This is useful to ensure that SSH connections are kept open or close cleanly (default true)
       --ping-client-interval duration                           Duration representing an interval to ping a client to ensure it is up (default 5s)
-      --ping-client-timeout duration                            Duration to wait for activity before closing a connection after sending a ping to a client (default 5s)
+      --ping-client-timeout duration                            Duration to wait for activity before closing a connection after sending a ping to a client.
+                                                                The client has to send something (data or a keepalive reply) at least every ping-client-interval plus ping-client-timeout (default 5s)
   -n, --port-bind-range string                                  Ports or port ranges that sish will allow to be bound when a user attempts to use TCP forwarding (default "0,1024-65535")
   -p, --private-key-passphrase string                           Passphrase to use to encrypt the server private key (default "S3Cr3tP4$$phrAsE")
   -l, --private-keys-directory string                           The location of other SSH server private keys. sish will add these as valid auth methods for SSH. Note, these need to be unencrypted OR use the private-key-passphrase (default "deploy/keys")
       --proxy-protocol                                          Use the proxy-protocol while proxying connections in order to pass-on IP address and port information
       --proxy-protocol-listener                                 Use the proxy-protocol to resolve ip addresses from user connections
       --proxy-protocol-policy string                            What to do with the proxy protocol header. Can be use, ignore, reject, or require (default "use")
-      --proxy-protocol-timeout duration                         The duration to wait for the proxy proto header (default 200ms)
+      --proxy-protocol-timeout duration                         The duration to wait for the proxy proto header when proxy-protocol-use-timeout is set. 0 waits forever (default 200ms)
       --proxy-protocol-trusted-upstreams string                 A comma separated list of IPs or CIDRs allowed to send a proxy protocol header.
-                                                                Other sources can still connect directly, but a header from them is rejected. Empty trusts all sources
-      --proxy-protocol-use-timeout                              Use a timeout for the proxy-protocol read
+                                                                Other sources can still connect directly, but their header isn't used (it's rejected with policy require). Empty trusts all sources, which lets any client set its own address
+      --proxy-protocol-use-timeout                              Use proxy-protocol-timeout for the proxy-protocol read. Without it the read waits up to 10s
   -q, --proxy-protocol-version string                           What version of the proxy protocol to use. Can either be 1, 2, or userdefined.
                                                                 If userdefined, the user needs to add a command to SSH called proxyproto=version (ie proxyproto=1) (default "1")
       --proxy-ssl-termination https://                          Whether sish is running behind an SSL-terminated reverse proxy
@@ -121,12 +126,17 @@ Flags:
       --redirect-root                                           Redirect the root domain to the location defined in --redirect-root-location (default true)
   -r, --redirect-root-location string                           The location to redirect requests to the root domain
                                                                 to instead of responding with a 404 (default "https://github.com/antoniomika/sish")
+      --require-host-key                                        Exit instead of generating a host key when private-keys-directory has none, so a missing volume doesn't change the host key
+      --revoke-removed-keys                                     Close the connections of clients that logged in with a public key that is removed from authentication-keys-directory (default true)
       --rewrite-host-header                                     Force rewrite the host header if the user provides host-header=host.com (default true)
       --service-console                                         Enable the service console for each service and send the info to connected clients
       --service-console-history int                             The number of recent requests kept per service and sent to a console when it connects, within 64 MiB per service and 512 MiB in all. 0 disables history (default 25)
-      --service-console-max-content-length int                  The max size in bytes of a request body, response body, or WebSocket message the console records. -1 records everything (default 1048576)
+      --service-console-max-content-length int                  The max size in bytes of a request body, response body, or WebSocket message the console records. -1 records whole bodies, reading them before they are forwarded, up to 64 MiB (default 1048576)
+      --service-console-redact-headers string                   A comma separated list of request and response headers whose values the console shows as [redacted]. Empty shows every header (default "Authorization,Proxy-Authorization,Cookie,Set-Cookie")
   -m, --service-console-token string                            The token to use for service console access. Auto generated if empty for each connected tunnel
       --service-console-websocket-messages int                  The number of recent messages kept per WebSocket connection and sent to a console when it connects. 0 turns off WebSocket inspection (default 200)
+      --session-options-timeout duration                        Duration a forward waits for the client's exec options (such as tcp-alias or sni-proxy) before it is set up without them (default 1s)
+      --shutdown-timeout duration                               Duration to wait on SIGINT or SIGTERM for client forwards to be torn down before exiting (default 5s)
       --sni-load-balancer                                       Enable the SNI load balancer (multiple clients can bind the same SNI domain/port)
       --sni-proxy                                               Enable the use of SNI proxying
       --sni-proxy-https                                         Enable the use of SNI proxying on the HTTPS port
@@ -140,6 +150,7 @@ Flags:
       --tcp-load-balancer                                       Enable the TCP load balancer (multiple clients can bind the same port)
       --time-format string                                      The time format to use for both HTTP and general log messages (default "2006/01/02 - 15:04:05")
       --verify-dns                                              Verify DNS information for hosts and ensure it matches a connecting users sha256 key fingerprint (default true)
+      --verify-dns-timeout duration                             Duration to wait for the DNS TXT lookup verify-dns makes when a client binds a domain (default 2s)
       --verify-ssl                                              Verify SSL certificates made on proxied HTTP connections (default true)
   -v, --version                                                 version for sish
       --welcome-message string                                  Message displayed to users upon connection (default "Press Ctrl-C to close the session.")

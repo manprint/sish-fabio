@@ -26,7 +26,9 @@ func newTestAliasHolder(t *testing.T, owners map[string][]string) *utils.AliasHo
 	}
 
 	for addr, allowed := range owners {
-		aH.SSHConnections.Store(addr, &utils.SSHConnection{TCPAliasesAllowedUsers: allowed})
+		owner := &utils.SSHConnection{}
+		owner.SetOptions(utils.SessionOptions{TCPAliasesAllowedUsers: allowed})
+		aH.SSHConnections.Store(addr, owner)
 
 		err := lb.UpsertServer(&url.URL{Host: base64.StdEncoding.EncodeToString([]byte(addr))})
 		if err != nil {

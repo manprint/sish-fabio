@@ -21,7 +21,9 @@ COPY . .
 ARG VERSION=dev
 ARG COMMIT=none
 ARG DATE=unknown
-ARG REPOSITORY=unknown
+# The module path, not the repository the image is built from: the version
+# variables live in the module's cmd package.
+ARG REPOSITORY=antoniomika/sish
 
 ARG TARGETOS
 ARG TARGETARCH

@@ -2,8 +2,10 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"strings"
@@ -46,7 +48,8 @@ func init() {
 
 	rootCmd.SetVersionTemplate(fmt.Sprintf("Version: %v\nCommit: %v\nDate: %v\n", Version, Commit, Date))
 
-	rootCmd.PersistentFlags().StringVarP(&configFile, "config", "c", "config.yml", "Config file")
+	rootCmd.PersistentFlags().StringVarP(&configFile, "config", "c", "config.yml", "Config file. sish exits if a config file passed here, or the default one if it exists, can't be read")
+	rootCmd.PersistentFlags().BoolP("config-watch", "", false, "Reload the config file when it changes. Only values read while running pick up the change, and a reload races with requests reading the config")
 
 	rootCmd.PersistentFlags().StringP("ssh-address", "a", "localhost:2222", "The address to listen for SSH connections")
 	rootCmd.PersistentFlags().StringP("http-address", "i", "localhost:80", "The address to listen for HTTP connections")
@@ -71,7 +74,7 @@ func init() {
 	rootCmd.PersistentFlags().StringP("port-bind-range", "n", "0,1024-65535", "Ports or port ranges that sish will allow to be bound when a user attempts to use TCP forwarding")
 	rootCmd.PersistentFlags().StringP("proxy-protocol-version", "q", "1", "What version of the proxy protocol to use. Can either be 1, 2, or userdefined.\nIf userdefined, the user needs to add a command to SSH called proxyproto=version (ie proxyproto=1)")
 	rootCmd.PersistentFlags().StringP("proxy-protocol-policy", "", "use", "What to do with the proxy protocol header. Can be use, ignore, reject, or require")
-	rootCmd.PersistentFlags().StringP("proxy-protocol-trusted-upstreams", "", "", "A comma separated list of IPs or CIDRs allowed to send a proxy protocol header.\nOther sources can still connect directly, but a header from them is rejected. Empty trusts all sources")
+	rootCmd.PersistentFlags().StringP("proxy-protocol-trusted-upstreams", "", "", "A comma separated list of IPs or CIDRs allowed to send a proxy protocol header.\nOther sources can still connect directly, but their header isn't used (it's rejected with policy require). Empty trusts all sources, which lets any client set its own address")
 	rootCmd.PersistentFlags().StringP("admin-console-token", "j", "", "The token to use for admin console access if it's enabled")
 	rootCmd.PersistentFlags().StringP("service-console-token", "m", "", "The token to use for service console access. Auto generated if empty for each connected tunnel")
 	rootCmd.PersistentFlags().StringP("append-user-to-subdomain-separator", "", "-", "The token to use for separating username and subdomain selection in a virtualhost")
@@ -90,6 +93,8 @@ func init() {
 	rootCmd.PersistentFlags().BoolP("bind-random-aliases", "", true, "Force bound alias tunnels to use random aliases instead of user provided ones")
 	rootCmd.PersistentFlags().BoolP("verify-ssl", "", true, "Verify SSL certificates made on proxied HTTP connections")
 	rootCmd.PersistentFlags().BoolP("verify-dns", "", true, "Verify DNS information for hosts and ensure it matches a connecting users sha256 key fingerprint")
+	rootCmd.PersistentFlags().BoolP("require-host-key", "", false, "Exit instead of generating a host key when private-keys-directory has none, so a missing volume doesn't change the host key")
+	rootCmd.PersistentFlags().BoolP("revoke-removed-keys", "", true, "Close the connections of clients that logged in with a public key that is removed from authentication-keys-directory")
 	rootCmd.PersistentFlags().BoolP("cleanup-unauthed", "", true, "Cleanup unauthed SSH connections after a set timeout")
 	rootCmd.PersistentFlags().BoolP("cleanup-unbound", "", false, "Cleanup unbound (unforwarded) SSH connections after a set timeout")
 	rootCmd.PersistentFlags().BoolP("bind-random-ports", "", true, "Force TCP tunnels to bind a random port, where the kernel will randomly assign it")
@@ -99,7 +104,7 @@ func init() {
 	rootCmd.PersistentFlags().BoolP("geodb", "", false, "Use a geodb to verify country IP address association for IP filtering")
 	rootCmd.PersistentFlags().BoolP("authentication", "", true, "Require authentication for the SSH service")
 	rootCmd.PersistentFlags().BoolP("proxy-protocol", "", false, "Use the proxy-protocol while proxying connections in order to pass-on IP address and port information")
-	rootCmd.PersistentFlags().BoolP("proxy-protocol-use-timeout", "", false, "Use a timeout for the proxy-protocol read")
+	rootCmd.PersistentFlags().BoolP("proxy-protocol-use-timeout", "", false, "Use proxy-protocol-timeout for the proxy-protocol read. Without it the read waits up to 10s")
 	rootCmd.PersistentFlags().BoolP("proxy-protocol-listener", "", false, "Use the proxy-protocol to resolve ip addresses from user connections")
 	rootCmd.PersistentFlags().BoolP("proxy-ssl-termination", "", false, "Whether sish is running behind an SSL-terminated reverse proxy\nIf true, the displayed HTTP URL will use `https://` despite running on port 80")
 	rootCmd.PersistentFlags().BoolP("https", "", false, "Listen for HTTPS connections. Requires a correct --https-certificate-directory")
@@ -143,7 +148,8 @@ func init() {
 	rootCmd.PersistentFlags().IntP("log-to-file-max-size", "", 500, "The maximum size of outputed log files in megabytes")
 	rootCmd.PersistentFlags().IntP("log-to-file-max-backups", "", 3, "The maxium number of rotated logs files to keep")
 	rootCmd.PersistentFlags().IntP("log-to-file-max-age", "", 28, "The maxium number of days to store log output in a file")
-	rootCmd.PersistentFlags().IntP("service-console-max-content-length", "", 1<<20, "The max size in bytes of a request body, response body, or WebSocket message the console records. -1 records everything")
+	rootCmd.PersistentFlags().IntP("service-console-max-content-length", "", 1<<20, "The max size in bytes of a request body, response body, or WebSocket message the console records. -1 records whole bodies, reading them before they are forwarded, up to 64 MiB")
+	rootCmd.PersistentFlags().StringP("service-console-redact-headers", "", "Authorization,Proxy-Authorization,Cookie,Set-Cookie", "A comma separated list of request and response headers whose values the console shows as [redacted]. Empty shows every header")
 	rootCmd.PersistentFlags().IntP("service-console-history", "", 25, "The number of recent requests kept per service and sent to a console when it connects, within 64 MiB per service and 512 MiB in all. 0 disables history")
 	rootCmd.PersistentFlags().IntP("service-console-websocket-messages", "", 200, "The number of recent messages kept per WebSocket connection and sent to a console when it connects. 0 turns off WebSocket inspection")
 
@@ -152,10 +158,16 @@ func init() {
 	rootCmd.PersistentFlags().DurationP("http-read-header-timeout", "", 30*time.Second, "Duration to wait for a visitor to send HTTP request headers, which also bounds the TLS handshake and the TLS hello read for SNI proxying. 0 waits forever")
 	rootCmd.PersistentFlags().DurationP("http-idle-timeout", "", 2*time.Minute, "Duration to keep an idle HTTP keep-alive connection from a visitor open. 0 keeps it open forever")
 	rootCmd.PersistentFlags().DurationP("ping-client-interval", "", 5*time.Second, "Duration representing an interval to ping a client to ensure it is up")
-	rootCmd.PersistentFlags().DurationP("ping-client-timeout", "", 5*time.Second, "Duration to wait for activity before closing a connection after sending a ping to a client")
-	rootCmd.PersistentFlags().DurationP("cleanup-unauthed-timeout", "", 5*time.Second, "Duration to wait before cleaning up an unauthed connection")
+	rootCmd.PersistentFlags().DurationP("ping-client-timeout", "", 5*time.Second, "Duration to wait for activity before closing a connection after sending a ping to a client.\nThe client has to send something (data or a keepalive reply) at least every ping-client-interval plus ping-client-timeout")
+	rootCmd.PersistentFlags().DurationP("cleanup-unauthed-timeout", "", 30*time.Second, "Duration a client has to finish the SSH handshake and authenticate before its connection is closed")
+	rootCmd.PersistentFlags().DurationP("http-backend-idle-timeout", "", 4*time.Second, "Duration an idle connection to a tunnel's HTTP backend is kept for reuse. Keep it below the backend's keep-alive timeout, or requests sent as the backend closes the connection fail with a 502. 0 keeps them forever")
+	rootCmd.PersistentFlags().DurationP("http-backend-response-header-timeout", "", 0, "Duration to wait for the response headers from a tunnel's HTTP backend before answering 502. 0 waits until the visitor gives up")
+	rootCmd.PersistentFlags().IntP("http-backend-max-conns", "", 0, "The max number of connections, each an SSH channel, open at once to one tunnel's HTTP backend. Others wait for one to be free. 0 is unlimited")
+	rootCmd.PersistentFlags().DurationP("verify-dns-timeout", "", 2*time.Second, "Duration to wait for the DNS TXT lookup verify-dns makes when a client binds a domain")
+	rootCmd.PersistentFlags().DurationP("shutdown-timeout", "", 5*time.Second, "Duration to wait on SIGINT or SIGTERM for client forwards to be torn down before exiting")
+	rootCmd.PersistentFlags().DurationP("session-options-timeout", "", 1*time.Second, "Duration a forward waits for the client's exec options (such as tcp-alias or sni-proxy) before it is set up without them")
 	rootCmd.PersistentFlags().DurationP("cleanup-unbound-timeout", "", 5*time.Second, "Duration to wait before cleaning up an unbound (unforwarded) connection")
-	rootCmd.PersistentFlags().DurationP("proxy-protocol-timeout", "", 200*time.Millisecond, "The duration to wait for the proxy proto header")
+	rootCmd.PersistentFlags().DurationP("proxy-protocol-timeout", "", 200*time.Millisecond, "The duration to wait for the proxy proto header when proxy-protocol-use-timeout is set. 0 waits forever")
 	rootCmd.PersistentFlags().DurationP("authentication-keys-directory-watch-interval", "", 200*time.Millisecond, "The interval to poll for filesystem changes for SSH keys")
 	rootCmd.PersistentFlags().DurationP("https-certificate-directory-watch-interval", "", 200*time.Millisecond, "The interval to poll for filesystem changes for HTTPS certificates")
 	rootCmd.PersistentFlags().DurationP("authentication-key-request-timeout", "", 5*time.Second, "Duration to wait for a response from the authentication key request")
@@ -180,14 +192,8 @@ func initConfig() {
 	viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
 	viper.AutomaticEnv()
 
-	if err := viper.ReadInConfig(); err == nil {
-		slog.Info(
-			"using config file",
-			"config", viper.ConfigFileUsed(),
-		)
-	}
-
-	viper.WatchConfig()
+	// A config file that can't be read is reported once logging is set up.
+	configErr := viper.ReadInConfig()
 
 	writers := []io.Writer{}
 
@@ -240,9 +246,33 @@ func initConfig() {
 
 	slog.SetDefault(logger)
 
-	viper.OnConfigChange(func(e fsnotify.Event) {
-		slog.Info("reloaded configuration file")
-	})
+	switch {
+	case configErr == nil:
+		slog.Info(
+			"using config file",
+			"config", viper.ConfigFileUsed(),
+		)
+	case errors.Is(configErr, fs.ErrNotExist) && !rootCmd.PersistentFlags().Changed("config"):
+		// The default config file is optional.
+	default:
+		// Starting with the defaults instead would hand out other names and ports.
+		utils.Fatal(
+			"unable to read config file",
+			"config", configFile,
+			"err", configErr,
+		)
+	}
+
+	if configErr == nil && viper.GetBool("config-watch") {
+		viper.OnConfigChange(func(e fsnotify.Event) {
+			slog.Info(
+				"config file changed. Values read at startup, such as listeners, filters and bans, keep their old value",
+				"config", e.Name,
+			)
+		})
+
+		viper.WatchConfig()
+	}
 
 	utils.Setup()
 }

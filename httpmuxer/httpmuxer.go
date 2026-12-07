@@ -221,10 +221,10 @@ func Start(state *utils.State) {
 				sshConnTmp, ok := currentListener.SSHConnections.Load(proxySock)
 				if ok {
 					sshConn := sshConnTmp
-					sshConn.SendLog(slog.LevelInfo, strings.TrimSpace(logLine), "http request", requestAttrs...)
+					sshConn.TrySendLog(slog.LevelInfo, strings.TrimSpace(logLine), "http request", requestAttrs...)
 				} else {
 					currentListener.SSHConnections.Range(func(key string, sshConn *utils.SSHConnection) bool {
-						sshConn.SendLog(slog.LevelInfo, strings.TrimSpace(logLine), "http request", requestAttrs...)
+						sshConn.TrySendLog(slog.LevelInfo, strings.TrimSpace(logLine), "http request", requestAttrs...)
 						return true
 					})
 				}
@@ -265,12 +265,13 @@ func Start(state *utils.State) {
 			}
 		}
 
-		hostname := hostSplit[0]
+		// Host names are case-insensitive, and bindings are stored in lower case.
+		hostname := strings.ToLower(hostSplit[0])
 		hostIsRoot := hostname == viper.GetString("domain")
 
 		// The redirect comes before consoles and auth challenges, so tokens and credentials aren't sent over HTTP.
 		redirectToHTTPS := func(force bool) bool {
-			if !force || c.Request.TLS != nil || !viper.GetBool("https") {
+			if !force || requestIsHTTPS(c.Request, trustedProxy) || !viper.GetBool("https") {
 				return false
 			}
 
@@ -321,7 +322,7 @@ func Start(state *utils.State) {
 		forceHTTPS := viper.GetBool("force-all-https")
 		checkForceHTTPS := func(holder *utils.HTTPHolder) {
 			holder.SSHConnections.Range(func(key string, sshConn *utils.SSHConnection) bool {
-				forceHTTPS = forceHTTPS || sshConn.ForceHTTPS
+				forceHTTPS = forceHTTPS || sshConn.Options().ForceHTTPS
 				return !forceHTTPS
 			})
 		}
@@ -354,48 +355,23 @@ func Start(state *utils.State) {
 			return
 		}
 
-		stripPath := viper.GetBool("strip-http-path")
-
-		currentListener.SSHConnections.Range(func(key string, sshConn *utils.SSHConnection) bool {
-			newHost := sshConn.HostHeader
-
-			if sshConn.StripPath != viper.GetBool("strip-http-path") {
-				stripPath = sshConn.StripPath
-			}
-
-			if newHost == "" {
-				return true
-			}
-
-			if len(hostSplit) > 1 {
-				newHost = fmt.Sprintf("%s:%s", newHost, hostSplit[1])
-			}
-
-			c.Request.Host = newHost
-			return false
-		})
+		hostHeader, stripPath := holderRequestOptions(currentListener)
 
 		if viper.GetBool("strip-http-path") && stripPath {
-			c.Request.RequestURI = strings.TrimPrefix(c.Request.RequestURI, currentListener.HTTPUrl.Path)
-			c.Request.URL.Path = strings.TrimPrefix(c.Request.URL.Path, currentListener.HTTPUrl.Path)
-			c.Request.URL.RawPath = strings.TrimPrefix(c.Request.URL.RawPath, currentListener.HTTPUrl.Path)
+			prefix := currentListener.HTTPUrl.Path
+			c.Request.RequestURI = stripPathPrefix(c.Request.RequestURI, prefix)
+			c.Request.URL.Path = stripPathPrefix(c.Request.URL.Path, prefix)
+			if c.Request.URL.RawPath != "" {
+				c.Request.URL.RawPath = stripPathPrefix(c.Request.URL.RawPath, prefix)
+			}
 		}
 
-		if viper.GetBool("rewrite-host-header") {
-			currentListener.SSHConnections.Range(func(key string, sshConn *utils.SSHConnection) bool {
-				newHost := sshConn.HostHeader
+		if hostHeader != "" {
+			if len(hostSplit) > 1 {
+				hostHeader = fmt.Sprintf("%s:%s", hostHeader, hostSplit[1])
+			}
 
-				if newHost == "" {
-					return true
-				}
-
-				if len(hostSplit) > 1 {
-					newHost = fmt.Sprintf("%s:%s", newHost, hostSplit[1])
-				}
-
-				c.Request.Host = newHost
-				return false
-			})
+			c.Request.Host = hostHeader
 		}
 
 		if (viper.GetBool("admin-console") || viper.GetBool("service-console")) && strings.HasPrefix(c.Request.URL.Path, "/_sish/") {
@@ -726,4 +702,84 @@ func redactURI(uri string, tokens ...string) string {
 	}
 
 	return path + "?" + strings.Join(params, "&")
+}
+
+// requestIsHTTPS reports whether the visitor sent the request over HTTPS:
+// either sish terminated TLS itself, or a trusted proxy did and says so with
+// X-Forwarded-Proto.
+func requestIsHTTPS(req *http.Request, trustedProxy func(remoteAddr string) bool) bool {
+	if req.TLS != nil {
+		return true
+	}
+
+	if trustedProxy == nil || !trustedProxy(req.RemoteAddr) {
+		return false
+	}
+
+	proto, _, _ := strings.Cut(req.Header.Get("X-Forwarded-Proto"), ",")
+
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
+}
+
+// holderRequestOptions returns the Host header (or "") and the strip path
+// setting for a request to holder. With several clients load balanced on the
+// holder, the client that connected first decides, so every request gets the
+// same options whichever client serves it.
+func holderRequestOptions(holder *utils.HTTPHolder) (string, bool) {
+	stripPath := viper.GetBool("strip-http-path")
+	hostHeader := ""
+
+	var first *utils.SSHConnection
+	var firstKey string
+	var hostFrom *utils.SSHConnection
+	var hostKey string
+
+	earlier := func(a *utils.SSHConnection, aKey string, b *utils.SSHConnection, bKey string) bool {
+		if b == nil {
+			return true
+		}
+
+		if !a.ConnectedAt.Equal(b.ConnectedAt) {
+			return a.ConnectedAt.Before(b.ConnectedAt)
+		}
+
+		return aKey < bKey
+	}
+
+	holder.SSHConnections.Range(func(key string, sshConn *utils.SSHConnection) bool {
+		if earlier(sshConn, key, first, firstKey) {
+			first, firstKey = sshConn, key
+		}
+
+		if sshConn.Options().HostHeader != "" && earlier(sshConn, key, hostFrom, hostKey) {
+			hostFrom, hostKey = sshConn, key
+		}
+
+		return true
+	})
+
+	if first != nil {
+		stripPath = first.Options().StripPath
+	}
+
+	if hostFrom != nil {
+		hostHeader = hostFrom.Options().HostHeader
+	}
+
+	return hostHeader, stripPath
+}
+
+// stripPathPrefix removes a binding's path prefix from a request path (or
+// request URI) at a segment boundary, keeping the result an absolute path.
+func stripPathPrefix(p, prefix string) string {
+	if prefix == "" || prefix == "/" || !utils.PathHasPrefix(p, prefix) {
+		return p
+	}
+
+	rest := strings.TrimPrefix(p, prefix)
+	if !strings.HasPrefix(rest, "/") {
+		rest = "/" + rest
+	}
+
+	return rest
 }

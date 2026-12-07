@@ -27,10 +27,11 @@ bind-random-subdomains-length: 3
 bind-root-domain: false
 bind-wildcards: false
 cleanup-unauthed: true
-cleanup-unauthed-timeout: 5s
+cleanup-unauthed-timeout: 30s
 cleanup-unbound: false
 cleanup-unbound-timeout: 5s
 config: config.yml
+config-watch: false
 debug: false
 debug-interval: 2s
 domain: ssi.sh
@@ -42,6 +43,9 @@ force-requested-subdomains: false
 force-tcp-address: false
 geodb: false
 http-address: localhost:80
+http-backend-idle-timeout: 4s
+http-backend-max-conns: 0
+http-backend-response-header-timeout: 0s
 http-idle-timeout: 2m
 http-load-balancer: false
 http-port-override: 0
@@ -85,12 +89,17 @@ proxy-protocol-version: "1"
 proxy-ssl-termination: false
 redirect-root: true
 redirect-root-location: https://github.com/antoniomika/sish
+require-host-key: false
+revoke-removed-keys: true
 rewrite-host-header: true
 service-console: false
 service-console-history: 25
 service-console-max-content-length: 1048576
+service-console-redact-headers: Authorization,Proxy-Authorization,Cookie,Set-Cookie
 service-console-token: ""
 service-console-websocket-messages: 200
+session-options-timeout: 1s
+shutdown-timeout: 5s
 sni-load-balancer: false
 sni-proxy: false
 sni-proxy-https: false
@@ -102,6 +111,7 @@ tcp-aliases-allowed-users: false
 tcp-load-balancer: false
 time-format: 2006/01/02 - 15:04:05
 verify-dns: true
+verify-dns-timeout: 2s
 verify-ssl: true
 welcome-message: "Press Ctrl-C to close the session."
 whitelisted-countries: ""

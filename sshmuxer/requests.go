@@ -115,13 +115,23 @@ func handleCancelRemoteForward(newRequest *ssh.Request, sshConn *utils.SSHConnec
 	}
 }
 
+// listenUnix opens the unix socket a forward's connections go through. Tests
+// replace it.
+var listenUnix = net.Listen
+
+// isWildcardBindAddr reports whether a forward's bind address means every
+// address rather than one address or an alias name.
+func isWildcardBindAddr(addr string) bool {
+	return addr == "" || addr == "*"
+}
+
 // handleRemoteForward will handle a remote forward request
 // and stand up the relevant listeners.
 func handleRemoteForward(newRequest *ssh.Request, sshConn *utils.SSHConnection, state *utils.State) {
 	select {
 	case <-sshConn.Exec:
 	case <-sshConn.Close:
-	case <-time.After(1 * time.Second):
+	case <-time.After(viper.GetDuration("session-options-timeout")):
 	}
 
 	cleanupOnce := &sync.Once{}
@@ -195,18 +205,23 @@ func handleRemoteForward(newRequest *ssh.Request, sshConn *utils.SSHConnection, 
 		comparePortHTTPS = 443
 	}
 
-	tcpAliasForced := viper.GetBool("tcp-aliases") && sshConn.TCPAlias
-	sniProxyForced := viper.GetBool("sni-proxy") && sshConn.SNIProxy
+	tcpAliasForced := viper.GetBool("tcp-aliases") && sshConn.Options().TCPAlias
+	sniProxyForced := viper.GetBool("sni-proxy") && sshConn.Options().SNIProxy
 
 	if tcpAliasForced {
 		listenerType = utils.AliasListener
 	} else if sniProxyForced {
 		listenerType = utils.TCPListener
 	} else if bindPort != comparePortHTTP && bindPort != comparePortHTTPS {
-		testAddr := net.ParseIP(check.Addr)
-		if check.Addr != "localhost" && testAddr == nil {
+		if isWildcardBindAddr(check.Addr) {
+			// OpenSSH sends "" for -R :port and "*" for -R '*:port', both
+			// meaning every address, as with GatewayPorts. "*" isn't an
+			// address to listen on, so it binds like "".
+			check.Addr = ""
+			listenerType = utils.TCPListener
+		} else if check.Addr != "localhost" && net.ParseIP(check.Addr) == nil {
 			listenerType = utils.AliasListener
-		} else if check.Addr == "localhost" || testAddr != nil {
+		} else {
 			listenerType = utils.TCPListener
 		}
 	}
@@ -246,7 +261,7 @@ func handleRemoteForward(newRequest *ssh.Request, sshConn *utils.SSHConnection, 
 
 	listenAddr := tmpfile.Name()
 
-	chanListener, err := net.Listen("unix", listenAddr)
+	chanListener, err := listenUnix("unix", listenAddr)
 	if err != nil {
 		slog.Error(
 			"error listening to unix socket",
@@ -456,9 +471,9 @@ func handleRemoteForward(newRequest *ssh.Request, sshConn *utils.SSHConnection, 
 		forwardingType = strings.ToUpper(connType)
 		forwardingName = tcpAddr
 
-		if !tH.NoHandle {
-			go tH.Handle(state)
-		}
+		// Every binding that joins the holder calls this, but only one
+		// accept loop runs per listener.
+		tH.StartHandle(state)
 
 		deferHandler = func() {
 			// handleTCPListener registers under this lock, so it can't join a listener this is closing.
@@ -521,11 +536,37 @@ func handleRemoteForward(newRequest *ssh.Request, sshConn *utils.SSHConnection, 
 
 	go func() {
 		defer cleanupOnce.Do(cleanupChanListener)
+
+		backoff := time.Duration(0)
+
 		for {
 			cl, err := listenerHolder.Accept()
 			if err != nil {
-				break
+				if utils.IsListenerClosed(err) {
+					return
+				}
+
+				// Errors such as running out of file descriptors pass, and
+				// giving up would leave the client connected with a dead forward.
+				backoff = utils.NextAcceptBackoff(backoff)
+
+				sshConn.Logger().Error(
+					"error accepting forwarded connection",
+					"err", err,
+					"listenerAddr", listenAddr,
+					"retryIn", backoff,
+				)
+
+				select {
+				case <-time.After(backoff):
+				case <-sshConn.Close:
+					return
+				}
+
+				continue
 			}
+
+			backoff = 0
 
 			go func() {
 				// RFC 4254 requires the originator address of a
@@ -550,7 +591,7 @@ func handleRemoteForward(newRequest *ssh.Request, sshConn *utils.SSHConnection, 
 
 				newChan, newReqs, err := sshConn.SSHConn.OpenChannel("forwarded-tcpip", ssh.Marshal(resp))
 				if err != nil {
-					sshConn.SendLog(
+					sshConn.TrySendLog(
 						slog.LevelError,
 						err.Error(),
 						"unable to open forwarded connection",

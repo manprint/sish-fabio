@@ -63,10 +63,20 @@ func checkSession(_ *ssh.Request, sshConn *utils.SSHConnection, state *utils.Sta
 	case <-sshConn.Session:
 		return
 	case <-time.After(2 * time.Second):
+		// Without a session nothing reads Messages. The drain stops if a
+		// session opens late, so its writer gets every message from then on.
 		go func() {
 			for {
 				select {
+				case <-sshConn.Session:
+					return
+				default:
+				}
+
+				select {
 				case <-sshConn.Messages:
+				case <-sshConn.Session:
+					return
 				case <-sshConn.Close:
 					return
 				}

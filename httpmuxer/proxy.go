@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -38,10 +39,7 @@ func RoundTripper() http.RoundTripper {
 	dialer := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		realAddr, err := base64.StdEncoding.DecodeString(strings.Split(addr, ":")[0])
 		if err != nil {
-			slog.Error(
-				"unable to parse socket",
-				"err", err,
-			)
+			return nil, fmt.Errorf("unable to parse socket address %q: %w", addr, err)
 		}
 
 		var d net.Dialer
@@ -53,23 +51,36 @@ func RoundTripper() http.RoundTripper {
 		InsecureSkipVerify: !viper.GetBool("verify-ssl"),
 	}
 
-	// Each new connection opens an SSH channel, a round trip to the client, so
-	// keep enough idle ones for concurrent requests. They have to expire before
-	// the idle timeout in CopyBoth closes the tunnel side.
-	idleTimeout := 90 * time.Second
-	if viper.GetBool("idle-connection") {
-		idleTimeout = viper.GetDuration("idle-connection-timeout") / 2
-	}
-
 	return &tunnelTransport{
 		base: &http.Transport{
-			DialContext:         dialer,
-			TLSClientConfig:     tlsConfig,
-			MaxIdleConnsPerHost: 64,
-			IdleConnTimeout:     idleTimeout,
+			DialContext:           dialer,
+			TLSClientConfig:       tlsConfig,
+			MaxIdleConnsPerHost:   64,
+			IdleConnTimeout:       backendIdleTimeout(),
+			ResponseHeaderTimeout: viper.GetDuration("http-backend-response-header-timeout"),
+			MaxConnsPerHost:       viper.GetInt("http-backend-max-conns"),
 		},
 		byName: map[string]*http.Transport{},
 	}
+}
+
+// backendIdleTimeout returns how long a connection to a tunnel's backend
+// stays idle in the pool. Each new connection opens an SSH channel, a round
+// trip to the client, so idle ones are reused for later requests. They have to
+// expire before the backend closes them, or a request that can't be retried,
+// such as a POST, can be sent on a connection the backend already closed. And
+// before the idle timeout in CopyBoth closes the tunnel side.
+func backendIdleTimeout() time.Duration {
+	idleTimeout := viper.GetDuration("http-backend-idle-timeout")
+
+	if viper.GetBool("idle-connection") {
+		limit := viper.GetDuration("idle-connection-timeout") / 2
+		if idleTimeout <= 0 || idleTimeout > limit {
+			idleTimeout = limit
+		}
+	}
+
+	return idleTimeout
 }
 
 // tunnelTransport sends HTTPS requests to a tunnel with the request's host as
@@ -272,7 +283,7 @@ func ResponseModifier(state *utils.State, hostname string, reqBody []byte, c *gi
 			encoding := response.Header.Get("Content-Encoding")
 
 			data := requestData(c, hostname, reqBody)
-			data["responseHeaders"] = response.Header
+			data["responseHeaders"] = redactHeaders(response.Header)
 			data["responseBody"] = base64.StdEncoding.EncodeToString(notCapturedResponse)
 
 			c.Set("broadcastHolder", currentListener)
@@ -280,10 +291,12 @@ func ResponseModifier(state *utils.State, hostname string, reqBody []byte, c *gi
 
 			switch {
 			case limit == -1 || (limit > -1 && response.ContentLength > -1 && response.ContentLength < limit):
-				resBody, readErr := io.ReadAll(response.Body)
-				response.Body = io.NopCloser(bytes.NewBuffer(resBody))
+				resBody, body, complete, readErr := readConsoleBody(response.Body)
+				response.Body = body
 
-				data["responseBody"] = base64.StdEncoding.EncodeToString(decodeConsoleBody(resBody, encoding, limit))
+				if complete {
+					data["responseBody"] = base64.StdEncoding.EncodeToString(decodeConsoleBody(resBody, encoding, consoleDecodeLimit(limit)))
+				}
 
 				// A cut-off body is still recorded, and the error makes the
 				// forwarder send a 502 in place of the partial response.
@@ -316,6 +329,44 @@ const (
 	maxConsoleDecoded = 64 << 20
 )
 
+// maxConsoleBuffered bounds how much of a body is read before it is
+// forwarded, which happens with service-console-max-content-length -1.
+// A larger body is forwarded as it streams, unrecorded.
+var maxConsoleBuffered int64 = maxConsoleDecoded
+
+// readConsoleBody reads body for the console before it is forwarded, up to
+// maxConsoleBuffered. It returns what it read, the body to forward in place
+// of body, and whether that is the whole body. A body that is larger is not
+// recorded: the part already read is forwarded ahead of the rest.
+func readConsoleBody(body io.ReadCloser) ([]byte, io.ReadCloser, bool, error) {
+	read, err := io.ReadAll(io.LimitReader(body, maxConsoleBuffered+1))
+	if err != nil {
+		return read, io.NopCloser(bytes.NewReader(read)), true, err
+	}
+
+	if int64(len(read)) <= maxConsoleBuffered {
+		return read, io.NopCloser(bytes.NewReader(read)), true, nil
+	}
+
+	rest := struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(read), body), body}
+
+	return nil, rest, false, nil
+}
+
+// consoleDecodeLimit returns how far a recorded body is decompressed for the
+// console. -1, everything, is still bounded, so a small compressed body can't
+// expand without limit.
+func consoleDecodeLimit(limit int64) int64 {
+	if limit < 0 {
+		return maxConsoleDecoded
+	}
+
+	return limit
+}
+
 // notCapturedRequest and notCapturedResponse stand in for bodies the console didn't record.
 var (
 	notCapturedRequest  = []byte("{\"_sish_status\": false, \"_sish_message\": \"request body size exceeds limit for service console\"}")
@@ -331,12 +382,16 @@ func readRequestBody(c *gin.Context) ([]byte, error) {
 
 	switch {
 	case limit == -1 || (limit > -1 && c.Request.ContentLength > -1 && c.Request.ContentLength < limit):
-		reqBody, err := io.ReadAll(c.Request.Body)
+		reqBody, body, complete, err := readConsoleBody(c.Request.Body)
 		if err != nil {
 			return nil, err
 		}
 
-		c.Request.Body = io.NopCloser(bytes.NewBuffer(reqBody))
+		c.Request.Body = body
+
+		if !complete {
+			return notCapturedRequest, nil
+		}
 
 		return reqBody, nil
 	case limit > -1 && c.Request.ContentLength == -1:
@@ -485,11 +540,35 @@ func consoleEnabled() bool {
 	return viper.GetBool("admin-console") || viper.GetBool("service-console")
 }
 
+// redactedValue replaces the values of headers in service-console-redact-headers.
+const redactedValue = "[redacted]"
+
+// redactHeaders returns a copy of h for the console, with the values of the
+// headers listed in service-console-redact-headers replaced. Consoles can
+// otherwise read the credentials of every visitor.
+func redactHeaders(h http.Header) http.Header {
+	redacted := h.Clone()
+	if redacted == nil {
+		redacted = http.Header{}
+	}
+
+	for _, name := range strings.FieldsFunc(viper.GetString("service-console-redact-headers"), utils.CommaSplitFields) {
+		name = http.CanonicalHeaderKey(strings.TrimSpace(name))
+		if values, ok := redacted[name]; ok {
+			for i := range values {
+				values[i] = redactedValue
+			}
+		}
+	}
+
+	return redacted
+}
+
 // requestData returns the request fields the console shows for c.
 func requestData(c *gin.Context, hostname string, reqBody []byte) map[string]any {
 	startTime := c.GetTime("startTime")
 
-	requestHeaders := c.Request.Header.Clone()
+	requestHeaders := redactHeaders(c.Request.Header)
 	requestHeaders.Add("Host", hostname)
 
 	return map[string]any{

@@ -5,6 +5,7 @@ package utils
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -12,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -23,8 +25,8 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,11 +108,14 @@ func Setup() {
 		Filter = ipfilter.NewNoDB(ipfilterOpts)
 	}
 
+	// Setup can run again, so the lists start over rather than grow.
+	bannedSubdomainList = []string{""}
 	bannedSubdomainList = append(bannedSubdomainList, strings.FieldsFunc(viper.GetString("banned-subdomains"), CommaSplitFields)...)
 	for k, v := range bannedSubdomainList {
 		bannedSubdomainList[k] = strings.ToLower(strings.TrimSpace(v) + "." + viper.GetString("domain"))
 	}
 
+	bannedAliasList = []string{""}
 	bannedAliasList = append(bannedAliasList, strings.FieldsFunc(viper.GetString("banned-aliases"), CommaSplitFields)...)
 	for k, v := range bannedAliasList {
 		bannedAliasList[k] = strings.ToLower(strings.TrimSpace(v))
@@ -138,6 +143,12 @@ func Setup() {
 		}
 
 		trustedUpstreams = append(trustedUpstreams, prefix)
+	}
+
+	if viper.GetBool("proxy-protocol-listener") && len(trustedUpstreams) == 0 {
+		slog.Warn(
+			"proxy-protocol-listener trusts every source, so any client can set its own address. Set proxy-protocol-trusted-upstreams to the proxies in front of sish",
+		)
 	}
 }
 
@@ -182,10 +193,17 @@ func CommaSplitFields(c rune) bool {
 	return c == ','
 }
 
-// LoadProxyProtoConfig will load the timeouts and policies for the proxy protocol.
+// LoadProxyProtoConfig will load the timeouts and policies for the proxy
+// protocol. Without proxy-protocol-use-timeout the library's 10s default
+// applies. With it, proxy-protocol-timeout applies, and 0 or less means no
+// timeout at all.
 func LoadProxyProtoConfig(l *proxyproto.Listener) {
 	if viper.GetBool("proxy-protocol-use-timeout") {
 		l.ReadHeaderTimeout = viper.GetDuration("proxy-protocol-timeout")
+		if l.ReadHeaderTimeout <= 0 {
+			// The library takes 0 as "use the default", and a negative value as none.
+			l.ReadHeaderTimeout = -1
+		}
 	}
 
 	l.ConnPolicy = func(connPolicyOptions proxyproto.ConnPolicyOptions) (proxyproto.Policy, error) {
@@ -195,7 +213,10 @@ func LoadProxyProtoConfig(l *proxyproto.Listener) {
 				return proxyproto.REJECT, fmt.Errorf("%w: %s", proxyproto.ErrInvalidUpstream, connPolicyOptions.Upstream)
 			}
 
-			return proxyproto.REJECT, nil
+			// SKIP doesn't look for a header at all, so a protocol where the
+			// server speaks first doesn't wait for the header timeout. A header
+			// such a source sends is passed on as data, not used.
+			return proxyproto.SKIP, nil
 		}
 
 		switch viper.GetString("proxy-protocol-policy") {
@@ -219,7 +240,8 @@ type portRange struct {
 // parsePortRanges parses a comma separated list of ports and inclusive port ranges.
 func parsePortRanges(portRanges string) ([]portRange, error) {
 	parsePort := func(s string) (uint32, error) {
-		port, err := strconv.ParseUint(strings.TrimSpace(s), 0, 16)
+		// Base 10 only: 0100 is port 100, not an octal 64.
+		port, err := strconv.ParseUint(strings.TrimSpace(s), 10, 16)
 		return uint32(port), err
 	}
 
@@ -250,6 +272,28 @@ func parsePortRanges(portRanges string) ([]portRange, error) {
 	return ranges, nil
 }
 
+// maxPortProbes bounds how many ports GetRandomPortInRange tries in a large range.
+const maxPortProbes = 1024
+
+// mergePortRanges sorts ranges and merges the ones that overlap or touch, so
+// that no port is counted twice.
+func mergePortRanges(ranges []portRange) []portRange {
+	sorted := slices.Clone(ranges)
+	slices.SortFunc(sorted, func(a, b portRange) int { return cmp.Compare(a.low, b.low) })
+
+	merged := []portRange{}
+	for _, r := range sorted {
+		if n := len(merged); n > 0 && r.low <= merged[n-1].high+1 {
+			merged[n-1].high = max(merged[n-1].high, r.high)
+			continue
+		}
+
+		merged = append(merged, r)
+	}
+
+	return merged
+}
+
 // GetRandomPortInRange returns a random port in the provided range that can
 // be listened on. The port range is a comma separated list of ranges or ports.
 func GetRandomPortInRange(listenAddr string, portRanges string) (uint32, error) {
@@ -257,6 +301,8 @@ func GetRandomPortInRange(listenAddr string, portRanges string) (uint32, error) 
 	if err != nil {
 		return 0, err
 	}
+
+	ranges = mergePortRanges(ranges)
 
 	total := uint64(0)
 	for _, r := range ranges {
@@ -275,10 +321,20 @@ func GetRandomPortInRange(listenAddr string, portRanges string) (uint32, error) 
 		return 0
 	}
 
-	// Try each port once, starting from a random offset.
 	start := mathrand.Uint64N(total)
-	for i := range total {
-		port := portAt((start + i) % total)
+
+	// A small range is tried port by port from a random offset. A large one
+	// is sampled at random a bounded number of times, rather than probing
+	// up to every port in it.
+	tries := total
+	next := func(i uint64) uint32 { return portAt((start + i) % total) }
+	if total > maxPortProbes {
+		tries = maxPortProbes
+		next = func(uint64) uint32 { return portAt(mathrand.Uint64N(total)) }
+	}
+
+	for i := range tries {
+		port := next(i)
 
 		ln, err := Listen(GenerateAddress(listenAddr, port))
 		if err != nil {
@@ -350,6 +406,15 @@ func loadPrivateKeys(config *ssh.ServerConfig) {
 		}
 
 		if err != nil {
+			// Public keys are often kept next to their private key.
+			if strings.HasSuffix(directory.Name(), ".pub") {
+				slog.Debug(
+					"skipping public key file in private-keys-directory",
+					"key", directory.Name(),
+				)
+				return
+			}
+
 			slog.Error(
 				"error parsing private key file",
 				"key", directory.Name(),
@@ -434,15 +499,6 @@ func WatchCerts(certManager *certmagic.Config) {
 	go func() {
 		w.Wait()
 
-		c := make(chan os.Signal, 1)
-		signal.Notify(c, os.Interrupt)
-		go func() {
-			for range c {
-				w.Close()
-				os.Exit(0)
-			}
-		}()
-
 		for {
 			select {
 			case _, ok := <-w.Event:
@@ -450,10 +506,14 @@ func WatchCerts(certManager *certmagic.Config) {
 					return
 				}
 				loadCerts(certManager)
-			case _, ok := <-w.Error:
+			case err, ok := <-w.Error:
 				if !ok {
 					return
 				}
+				slog.Error(
+					"error watching https certificate directory",
+					"err", err,
+				)
 			}
 		}
 	}()
@@ -468,9 +528,13 @@ func WatchCerts(certManager *certmagic.Config) {
 	}()
 }
 
-// WatchKeys watches ssh keys for changes and will load them.
-func WatchKeys() {
+// WatchKeys watches ssh keys for changes and will load them. If
+// revoke-removed-keys is on, connections that logged in with a key that is no
+// longer in the directory are closed.
+func WatchKeys(state *State) {
 	loadKeys()
+
+	revoker := newKeyRevoker(state)
 
 	w := watcher.New()
 	w.SetMaxEvents(1)
@@ -485,15 +549,6 @@ func WatchKeys() {
 	go func() {
 		w.Wait()
 
-		c := make(chan os.Signal, 1)
-		signal.Notify(c, os.Interrupt)
-		go func() {
-			for range c {
-				w.Close()
-				os.Exit(0)
-			}
-		}()
-
 		for {
 			select {
 			case _, ok := <-w.Event:
@@ -501,10 +556,15 @@ func WatchKeys() {
 					return
 				}
 				loadKeys()
-			case _, ok := <-w.Error:
+				revoker.schedule()
+			case err, ok := <-w.Error:
 				if !ok {
 					return
 				}
+				slog.Error(
+					"error watching authentication keys directory",
+					"err", err,
+				)
 			}
 		}
 	}()
@@ -517,6 +577,88 @@ func WatchKeys() {
 			)
 		}
 	}()
+}
+
+const (
+	// pubKeySourceExtension records in a connection's permissions where its
+	// public key was accepted from.
+	pubKeySourceExtension = "pubKeySource"
+
+	// pubKeySourceDirectory marks a key from authentication-keys-directory.
+	pubKeySourceDirectory = "directory"
+)
+
+// keyRevokeDelay is how long the key directory has to stay unchanged before
+// connections whose key was removed are closed. A file saved in steps can
+// look empty for a moment, and that must not close its connections.
+var keyRevokeDelay = 2 * time.Second
+
+// keyRevoker closes connections whose key was removed from the keys directory.
+type keyRevoker struct {
+	state *State
+	mu    sync.Mutex
+	timer *time.Timer
+}
+
+func newKeyRevoker(state *State) *keyRevoker {
+	return &keyRevoker{state: state}
+}
+
+// schedule runs a revocation once the directory has been quiet for keyRevokeDelay.
+func (r *keyRevoker) schedule() {
+	if r.state == nil || !viper.GetBool("revoke-removed-keys") {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+
+	r.timer = time.AfterFunc(keyRevokeDelay, func() {
+		// Read the directory again: the load that scheduled this may have
+		// seen a file halfway through being written.
+		loadKeys()
+		RevokeRemovedKeys(r.state)
+	})
+}
+
+// RevokeRemovedKeys closes the connections that logged in with a key from
+// authentication-keys-directory that is no longer there.
+func RevokeRemovedKeys(state *State) {
+	holderLock.Lock()
+	keys := certHolder
+	holderLock.Unlock()
+
+	current := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		current[string(key.Marshal())] = true
+	}
+
+	state.SSHConnections.Range(func(_ string, conn *SSHConnection) bool {
+		perms := conn.SSHConn.Permissions
+		if perms == nil || perms.Extensions[pubKeySourceExtension] != pubKeySourceDirectory {
+			return true
+		}
+
+		key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(perms.Extensions["pubKey"]))
+		if err != nil || current[string(key.Marshal())] {
+			return true
+		}
+
+		conn.Logger().Info(
+			"closing connection whose key was removed",
+			"pubKeyFingerprint", perms.Extensions["pubKeyFingerprint"],
+		)
+
+		conn.TrySendLog(slog.LevelWarn, "Your key was removed from the server. Closing connection.", "key removed")
+
+		go conn.CleanUp(state)
+
+		return true
+	})
 }
 
 // loadKeys loads public keys from the keys directory into a slice that is used
@@ -532,7 +674,6 @@ func loadKeys() {
 					slog.Debug(
 						"can't load file as public key",
 						"dirEntry", d.Name(),
-						"keyBytes", keyBytes,
 						"err", e,
 					)
 				}
@@ -655,8 +796,9 @@ func GetSSHConfig() *ssh.ServerConfig {
 				if bytes.Equal(key.Marshal(), i.Marshal()) {
 					permssionsData := &ssh.Permissions{
 						Extensions: map[string]string{
-							"pubKey":            string(authKey),
-							"pubKeyFingerprint": ssh.FingerprintSHA256(key),
+							"pubKey":              string(authKey),
+							"pubKeyFingerprint":   ssh.FingerprintSHA256(key),
+							pubKeySourceExtension: pubKeySourceDirectory,
 						},
 					}
 
@@ -869,10 +1011,10 @@ func generatePrivateKey(passphrase string) []byte {
 		pemData = pem.EncodeToMemory(pemBlock)
 	}
 
-	err = os.WriteFile(filepath.Join(viper.GetString("private-keys-directory"), "ssh_key"), pemData, 0600)
+	err = writeFileAtomic(filepath.Join(viper.GetString("private-keys-directory"), "ssh_key"), pemData, 0600)
 	if err != nil {
 		slog.Error(
-			"error writing to file",
+			"error writing the generated host key. It changes on every restart until it can be saved",
 			"err", err,
 		)
 	}
@@ -880,36 +1022,78 @@ func generatePrivateKey(passphrase string) []byte {
 	return pemData
 }
 
+// writeFileAtomic writes data to a temporary file next to path and renames it
+// over path, so that a crash or a full disk never leaves a partial file.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	return os.Rename(tmpName, path)
+}
+
 // ParsePrivateKey parses the PrivateKey into a ssh.Signer and
 // let's it be used by the SSH server.
+// A new key is only generated when ssh_key doesn't exist and
+// require-host-key is off. Clients that saw the old key refuse a new one, so
+// a key that can't be read or parsed stops sish instead of being replaced.
 func loadPrivateKey(passphrase string) ssh.Signer {
 	var signer ssh.Signer
 
-	pk, err := os.ReadFile(filepath.Join(viper.GetString("private-keys-directory"), "ssh_key"))
-	if err != nil {
-		slog.Error(
-			"error loading private key, generating a new one",
-			"err", err,
+	keyPath := filepath.Join(viper.GetString("private-keys-directory"), "ssh_key")
+
+	pk, err := os.ReadFile(keyPath)
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist) && !viper.GetBool("require-host-key"):
+		slog.Warn(
+			"no host key found, generating a new one. Clients that know another host key for this server will refuse to connect",
+			"path", keyPath,
 		)
 		pk = generatePrivateKey(passphrase)
+	default:
+		Fatal(
+			"unable to load host key. Restore it, or remove it and turn off require-host-key to generate a new one",
+			"path", keyPath,
+			"err", err,
+		)
 	}
 
 	if passphrase != "" {
 		signer, err = ssh.ParsePrivateKeyWithPassphrase(pk, []byte(passphrase))
-		if err != nil {
-			Fatal(
-				"unable to parse private key",
-				"err", err,
-			)
-		}
 	} else {
 		signer, err = ssh.ParsePrivateKey(pk)
-		if err != nil {
-			Fatal(
-				"unable to parse private key",
-				"err", err,
-			)
-		}
+	}
+
+	if err != nil {
+		Fatal(
+			"unable to parse host key. Restore it, or remove it to generate a new one",
+			"path", keyPath,
+			"err", err,
+		)
 	}
 
 	return signer
@@ -927,25 +1111,55 @@ func inList(host string, bannedList []string) bool {
 	return false
 }
 
+// dnsResolver resolves the TXT records verifyDNS checks. Tests replace it.
+var dnsResolver = net.DefaultResolver
+
+// defaultVerifyDNSTimeout bounds a TXT lookup when verify-dns-timeout isn't set.
+const defaultVerifyDNSTimeout = 2 * time.Second
+
 // verifyDNS will verify that a specific domain/subdomain combo matches
 // the specific TXT entry that exists for the domain. It will check that the
-// publickey used for auth is at least included in the TXT records for the domain.
+// publickey used for auth is at least included in the TXT records for the
+// domain. The lookup runs while the client waits for its forward, so it is
+// bounded by verify-dns-timeout, and it is skipped for single label names,
+// which can't be a domain the client owns.
 func verifyDNS(addr string, sshConn *SSHConnection) (bool, string, error) {
 	if !viper.GetBool("verify-dns") || sshConn.SSHConn.Permissions == nil {
 		return false, "", nil
 	}
 
-	if _, ok := sshConn.SSHConn.Permissions.Extensions["pubKeyFingerprint"]; !ok {
+	fingerprint, ok := sshConn.SSHConn.Permissions.Extensions["pubKeyFingerprint"]
+	if !ok {
 		return false, "", nil
 	}
 
+	name := strings.TrimSuffix(addr, ".")
+	if !strings.Contains(name, ".") {
+		return false, "", nil
+	}
+
+	timeout := viper.GetDuration("verify-dns-timeout")
+	if timeout <= 0 {
+		timeout = defaultVerifyDNSTimeout
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
 	// The trailing dot keeps the resolver from retrying the name under its search domains.
-	records, err := net.LookupTXT(fmt.Sprintf("%s.%s.", sishDNSPrefix, strings.TrimSuffix(addr, ".")))
+	records, err := dnsResolver.LookupTXT(ctx, fmt.Sprintf("%s.%s.", sishDNSPrefix, name))
+	if err != nil {
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+			return false, "", nil
+		}
+
+		return false, "", err
+	}
 
 	for _, v := range records {
-		match := sshConn.SSHConn.Permissions.Extensions["pubKeyFingerprint"] == v
-		if match {
-			return match, v, err
+		if v == fingerprint {
+			return true, v, nil
 		}
 	}
 
@@ -967,7 +1181,7 @@ func GetOpenPort(addr string, port uint32, state *State, sshConn *SSHConnection,
 
 		// An SNI forward's requested address is its hostname, which isn't an address to listen on.
 		if bindAddr == "" || sniProxyEnabled {
-			bindAddr = sshConn.TCPAddress
+			bindAddr = sshConn.Options().TCPAddress
 		}
 
 		if bindAddr == "" || (IsLocalhost(bindAddr) && viper.GetBool("localhost-as-all")) || viper.GetBool("force-tcp-address") {
@@ -1147,7 +1361,7 @@ func httpBindingConflict(state *State, host, path, username, password string, ss
 	taken := false
 
 	state.HTTPListeners.Range(func(key string, locationListener *HTTPHolder) bool {
-		if host != locationListener.HTTPUrl.Host || !strings.HasPrefix(path, locationListener.HTTPUrl.Path) {
+		if host != locationListener.HTTPUrl.Host || !PathHasPrefix(path, locationListener.HTTPUrl.Path) {
 			return true
 		}
 
@@ -1274,7 +1488,7 @@ func GetOpenSNIHost(addr string, state *State, sshConn *SSHConnection, tH *TCPHo
 
 		dnsMatch, _, err := verifyDNS(addr, sshConn)
 		if err != nil {
-			slog.Debug(
+			slog.Warn(
 				"error looking up txt records for host",
 				"err", err,
 				"host", addr,
@@ -1386,15 +1600,8 @@ func GetOpenHost(addr string, state *State, sshConn *SSHConnection) (*url.URL, *
 			addr = hostParts[1]
 
 			if viper.GetBool("bind-http-auth") && len(hostParts[0]) > 0 {
-				authParts := strings.Split(hostParts[0], ":")
-
-				if len(authParts) > 0 {
-					username = authParts[0]
-				}
-
-				if len(authParts) > 1 {
-					password = authParts[1]
-				}
+				// The password may contain ':' itself.
+				username, password, _ = strings.Cut(hostParts[0], ":")
 			}
 		}
 
@@ -1422,7 +1629,7 @@ func GetOpenHost(addr string, state *State, sshConn *SSHConnection) (*url.URL, *
 
 		dnsMatch, _, err := verifyDNS(addr, sshConn)
 		if err != nil {
-			slog.Debug(
+			slog.Warn(
 				"error looking up txt records for host",
 				"err", err,
 				"host", addr,
@@ -1524,6 +1731,17 @@ func GetOpenHost(addr string, state *State, sshConn *SSHConnection) (*url.URL, *
 	return getUnusedHost()
 }
 
+// aliasBanned reports whether banned-aliases lists an alias (name:port),
+// its name alone, or its name with any port (name:*).
+func aliasBanned(alias string) bool {
+	name := alias
+	if i := strings.LastIndex(alias, ":"); i >= 0 {
+		name = alias[:i]
+	}
+
+	return inList(alias, bannedAliasList) || inList(name, bannedAliasList) || inList(name+":*", bannedAliasList)
+}
+
 // GetOpenAlias returns open aliases or a random one if it is not enabled.
 // If load balancing is enabled, it will return the requested alias.
 func GetOpenAlias(addr string, port string, state *State, sshConn *SSHConnection) (string, *AliasHolder) {
@@ -1562,7 +1780,7 @@ func GetOpenAlias(addr string, port string, state *State, sshConn *SSHConnection
 				return false
 			}
 
-			if viper.GetBool("bind-random-aliases") || !first || inList(alias, bannedAliasList) {
+			if viper.GetBool("bind-random-aliases") || !first || aliasBanned(alias) {
 				reportUnavailable(true)
 				alias = getRandomAlias()
 			}
@@ -1579,7 +1797,12 @@ func GetOpenAlias(addr string, port string, state *State, sshConn *SSHConnection
 			return ok
 		}
 
-		for checkAlias() {
+		// Every random alias of this length may be taken, so don't retry forever.
+		for attempts := 1; checkAlias(); attempts++ {
+			if attempts >= maxBindAttempts {
+				bindErr = fmt.Errorf("unable to find a free alias")
+				break
+			}
 		}
 
 		if bindErr != nil {
@@ -1614,6 +1837,26 @@ func RandomString(n int) string {
 	return string(b)
 }
 
+// PathHasPrefix reports whether path is prefix or lies under it, so that a
+// binding at /api serves /api and /api/x but not /apix.
+func PathHasPrefix(path, prefix string) bool {
+	if !strings.HasPrefix(path, prefix) {
+		return false
+	}
+
+	if len(path) == len(prefix) || prefix == "" || strings.HasSuffix(prefix, "/") {
+		return true
+	}
+
+	// A request URI can go straight from the path to its query.
+	switch path[len(prefix)] {
+	case '/', '?':
+		return true
+	}
+
+	return false
+}
+
 // MatchHTTPHolder returns the listener for a request and whether the request
 // still needs to send its credentials. An exact host beats a wildcard and the
 // longest matching path wins. Listeners at the same host and path are told
@@ -1644,7 +1887,7 @@ func MatchHTTPHolder(listeners *syncmap.Map[string, *HTTPHolder], hostname, path
 	var bestRank rank
 
 	listeners.Range(func(_ string, l *HTTPHolder) bool {
-		if !strings.HasPrefix(path, l.HTTPUrl.Path) || (hostname != l.HTTPUrl.Host && !MatchesWildcardHost(hostname, l.HTTPUrl.Host)) {
+		if !PathHasPrefix(path, l.HTTPUrl.Path) || (hostname != l.HTTPUrl.Host && !MatchesWildcardHost(hostname, l.HTTPUrl.Host)) {
 			return true
 		}
 

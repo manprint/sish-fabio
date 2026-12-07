@@ -30,7 +30,9 @@ type Message struct {
 	Size       int64
 	Truncated  bool
 	Compressed bool
-	// Undecoded is set when a compressed message couldn't be decompressed. Payload is then empty.
+	// Undecoded is set when a compressed message wasn't decompressed, because
+	// it couldn't be or because the limit is 0. Payload is then empty and Size
+	// is the compressed size.
 	Undecoded   bool
 	CloseCode   int
 	CloseReason string
@@ -253,6 +255,14 @@ func (p *parser) consume(chunk []byte) {
 		return
 	}
 
+	if p.compressed && p.limit == 0 {
+		// Nothing of the payload is kept, so it isn't decoded either. Only
+		// its compressed size is counted.
+		p.size += int64(len(chunk))
+		p.advanceMask(len(chunk))
+		return
+	}
+
 	if p.compressed {
 		// Compressed payloads are kept whole because decoding needs all of it.
 		if len(p.payload)+len(chunk) > maxCompressedMessage {
@@ -316,7 +326,11 @@ func (p *parser) endFrame(out []Message) []Message {
 	p.inMessage = false
 
 	msg := Message{Opcode: p.msgOpcode, Compressed: p.compressed}
-	if p.compressed {
+	switch {
+	case p.compressed && p.limit == 0:
+		msg.Undecoded = true
+		msg.Size = p.size
+	case p.compressed:
 		var decoded []byte
 		var size int64
 		var err error
@@ -336,7 +350,7 @@ func (p *parser) endFrame(out []Message) []Message {
 			msg.Size = size
 			msg.Truncated = p.limit >= 0 && size > int64(p.limit)
 		}
-	} else {
+	default:
 		msg.Payload = append([]byte(nil), p.payload...)
 		msg.Size = p.size
 		msg.Truncated = p.truncated

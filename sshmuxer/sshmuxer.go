@@ -3,6 +3,8 @@
 package sshmuxer
 
 import (
+	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"os"
@@ -10,6 +12,8 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/antoniomika/sish/httpmuxer"
@@ -91,14 +95,14 @@ func Start() {
 		httpsPort = viper.GetInt("https-port-override")
 	}
 
-	utils.WatchKeys()
-
 	state := utils.NewState()
 	state.Ports.HTTPPort = httpPort
 	state.Ports.HTTPSPort = httpsPort
 	state.Ports.SSHPort = sshPort
 
 	state.Console.State = state
+
+	utils.WatchKeys(state)
 
 	go httpmuxer.Start(state)
 
@@ -219,8 +223,9 @@ func Start() {
 	state.Listeners.Store(viper.GetString("ssh-address"), listener)
 
 	defer func() {
+		// The shutdown below may have closed it already.
 		err := listener.Close()
-		if err != nil {
+		if err != nil && !utils.IsListenerClosed(err) {
 			slog.Error(
 				"error closing listener",
 				"err", err,
@@ -230,11 +235,23 @@ func Start() {
 		state.Listeners.Delete(viper.GetString("ssh-address"))
 	}()
 
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt)
+	// SIGINT or SIGTERM stops accepting and shuts down in order. A second
+	// signal kills the process, since stop restores the default handling.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	go func() {
-		for range c {
-			os.Exit(0)
+		<-ctx.Done()
+		stop()
+
+		slog.Info("shutting down")
+
+		err := listener.Close()
+		if err != nil && !errors.Is(err, net.ErrClosed) {
+			slog.Error(
+				"error closing listener",
+				"err", err,
+			)
 		}
 	}()
 
@@ -243,8 +260,12 @@ func Start() {
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
+			if ctx.Err() != nil || utils.IsListenerClosed(err) {
+				break
+			}
+
 			// Errors such as running out of file descriptors pass, so keep accepting.
-			backoff = min(max(2*backoff, 5*time.Millisecond), time.Second)
+			backoff = utils.NextAcceptBackoff(backoff)
 
 			slog.Error(
 				"error accepting from listener",
@@ -260,6 +281,8 @@ func Start() {
 
 		go handleConn(conn, state, sshConfig)
 	}
+
+	utils.Shutdown(state, viper.GetDuration("shutdown-timeout"))
 }
 
 // handleConn handles a single accepted SSH connection: it performs the SSH
@@ -289,41 +312,54 @@ func handleConn(conn net.Conn, state *utils.State, sshConfig *ssh.ServerConfig) 
 		return
 	}
 
-	clientLoggedInMutex := &sync.Mutex{}
+	// Liveness is measured on what the client sends, see livenessConn.
+	lConn := &livenessConn{Conn: conn}
 
-	clientLoggedInMutex.Lock()
-	clientLoggedIn := false
-	clientLoggedInMutex.Unlock()
-
+	// The whole handshake, authentication included, has to finish in time.
+	var unauthedTimer *time.Timer
 	if viper.GetBool("cleanup-unauthed") {
-		go func() {
-			<-time.After(viper.GetDuration("cleanup-unauthed-timeout"))
-			clientLoggedInMutex.Lock()
-			if !clientLoggedIn {
-				err := conn.Close()
-				if err != nil {
-					slog.Error(
-						"error closing unauthenticated connection",
-						"err", err,
-					)
-				}
+		timeout := viper.GetDuration("cleanup-unauthed-timeout")
+		unauthedTimer = time.AfterFunc(timeout, func() {
+			slog.Info(
+				"closing connection that did not authenticate in time",
+				"remoteAddr", conn.RemoteAddr().String(),
+				"timeout", timeout,
+			)
+
+			err := conn.Close()
+			if err != nil && !errors.Is(err, net.ErrClosed) {
+				slog.Error(
+					"error closing unauthenticated connection",
+					"err", err,
+				)
 			}
-			clientLoggedInMutex.Unlock()
-		}()
+		})
 	}
 
-	slog.Info(
+	// Scanners connect all the time, so only connections that log in are
+	// logged at Info.
+	slog.Debug(
 		"accepted ssh connection",
 		"remoteAddr", conn.RemoteAddr().String(),
 	)
 
-	sshConn, chans, reqs, err := ssh.NewServerConn(conn, sshConfig)
-	clientLoggedInMutex.Lock()
-	clientLoggedIn = true
-	clientLoggedInMutex.Unlock()
+	sshConn, chans, reqs, err := ssh.NewServerConn(lConn, sshConfig)
+
+	// A timer that already fired has closed, or is closing, the connection.
+	if unauthedTimer != nil && !unauthedTimer.Stop() && err == nil {
+		err = errors.New("authentication timed out")
+		_ = sshConn.Close()
+	}
+
 	if err != nil {
+		slog.Debug(
+			"ssh handshake failed",
+			"remoteAddr", conn.RemoteAddr().String(),
+			"err", err,
+		)
+
 		err := conn.Close()
-		if err != nil {
+		if err != nil && !errors.Is(err, net.ErrClosed) {
 			slog.Error(
 				"error closing connection",
 				"err", err,
@@ -331,6 +367,12 @@ func handleConn(conn net.Conn, state *utils.State, sshConfig *ssh.ServerConfig) 
 		}
 		return
 	}
+
+	slog.Info(
+		"ssh connection established",
+		"remoteAddr", conn.RemoteAddr().String(),
+		"user", sshConn.User(),
+	)
 
 	pubKeyFingerprint := ""
 
@@ -341,19 +383,20 @@ func handleConn(conn net.Conn, state *utils.State, sshConfig *ssh.ServerConfig) 
 	}
 
 	holderConn := &utils.SSHConnection{
-		SSHConn:                sshConn,
-		Listeners:              syncmap.New[string, net.Listener](),
-		Closed:                 &sync.Once{},
-		Close:                  make(chan bool),
-		Exec:                   make(chan bool),
-		Messages:               make(chan string),
-		Session:                make(chan bool),
-		SetupLock:              &sync.Mutex{},
-		TCPAliasesAllowedUsers: []string{pubKeyFingerprint},
-		ConnectedAt:            time.Now(),
+		SSHConn:     sshConn,
+		Listeners:   syncmap.New[string, net.Listener](),
+		Closed:      &sync.Once{},
+		Close:       make(chan bool),
+		Exec:        make(chan bool),
+		Messages:    make(chan string, utils.MessageBufferSize),
+		Session:     make(chan bool),
+		SetupLock:   &sync.Mutex{},
+		ConnectedAt: time.Now(),
 	}
 
-	state.SSHConnections.Store(sshConn.RemoteAddr().String(), holderConn)
+	holderConn.SetOptions(utils.DefaultSessionOptions(pubKeyFingerprint))
+
+	state.AddSSHConnection(holderConn)
 
 	go func() {
 		err := sshConn.Wait()
@@ -378,26 +421,30 @@ func handleConn(conn net.Conn, state *utils.State, sshConfig *ssh.ServerConfig) 
 	go func() {
 		select {
 		case <-holderConn.Exec:
-		case <-time.After(1 * time.Second):
-			break
+		case <-time.After(viper.GetDuration("session-options-timeout")):
+		case <-holderConn.Close:
+			return
 		}
 
 		runTime := 0.0
 		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
 
 		for {
 			select {
 			case <-ticker.C:
 				runTime++
 
-				if holderConn.Deadline != nil && time.Now().After(*holderConn.Deadline) {
+				opts := holderConn.Options()
+
+				if opts.Deadline != nil && time.Now().After(*opts.Deadline) {
 					holderConn.SendLog(slog.LevelInfo, "Connection deadline reached. Closing connection.", "connection deadline reached")
 					time.Sleep(1 * time.Millisecond)
 					holderConn.CleanUp(state)
 					return
 				}
 
-				if ((viper.GetBool("cleanup-unbound") && runTime > viper.GetDuration("cleanup-unbound-timeout").Seconds()) || holderConn.AutoClose) && holderConn.ListenerCount() == 0 {
+				if ((viper.GetBool("cleanup-unbound") && runTime > viper.GetDuration("cleanup-unbound-timeout").Seconds()) || opts.AutoClose) && holderConn.ListenerCount() == 0 {
 					holderConn.SendLog(slog.LevelInfo, "No forwarding requests sent. Closing connection.", "no forwarding requests sent")
 					time.Sleep(1 * time.Millisecond)
 					holderConn.CleanUp(state)
@@ -409,24 +456,24 @@ func handleConn(conn net.Conn, state *utils.State, sshConfig *ssh.ServerConfig) 
 	}()
 
 	if viper.GetBool("ping-client") {
+		tickDuration := viper.GetDuration("ping-client-interval")
+
+		// From now on the client has to send something at least every
+		// interval plus timeout. Replies to the keepalives below are enough
+		// on an idle connection, and on a busy one any data counts, however
+		// late a reply queued behind it arrives.
+		lConn.SetIdleTimeout(tickDuration + viper.GetDuration("ping-client-timeout"))
+
 		go func() {
-			tickDuration := viper.GetDuration("ping-client-interval")
 			ticker := time.NewTicker(tickDuration)
+			defer ticker.Stop()
 
 			for {
-				err := conn.SetDeadline(time.Now().Add(tickDuration).Add(viper.GetDuration("ping-client-timeout")))
-				if err != nil {
-					slog.Error(
-						"unable to set deadline",
-						"err", err,
-					)
-				}
-
 				select {
 				case <-ticker.C:
 					_, _, err := sshConn.SendRequest("keepalive@sish", true, nil)
 					if err != nil {
-						slog.Error(
+						slog.Debug(
 							"error retrieving keepalive response",
 							"err", err,
 						)
@@ -438,4 +485,43 @@ func handleConn(conn net.Conn, state *utils.State, sshConfig *ssh.ServerConfig) 
 			}
 		}()
 	}
+}
+
+// livenessConn closes a connection on which the client has sent nothing for
+// longer than its idle timeout. Unlike a deadline renewed by keepalive
+// replies, it can't fire while data flows in, even if the replies queue
+// behind that data on a slow link.
+type livenessConn struct {
+	net.Conn
+	idleTimeout atomic.Int64
+}
+
+// SetIdleTimeout starts the check, or changes its timeout. Zero turns it off.
+func (c *livenessConn) SetIdleTimeout(timeout time.Duration) {
+	c.idleTimeout.Store(int64(timeout))
+
+	// A read may already be waiting, with no deadline.
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+
+	if err := c.SetReadDeadline(deadline); err != nil {
+		slog.Debug(
+			"unable to set read deadline",
+			"err", err,
+		)
+	}
+}
+
+// Read extends the read deadline before every read, so the deadline only
+// passes once nothing arrives for a whole idle timeout.
+func (c *livenessConn) Read(b []byte) (int, error) {
+	if timeout := time.Duration(c.idleTimeout.Load()); timeout > 0 {
+		if err := c.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+			return 0, err
+		}
+	}
+
+	return c.Conn.Read(b)
 }

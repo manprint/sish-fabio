@@ -95,7 +95,7 @@ var errAliasNotAllowed = errors.New("fingerprint not allowed by any alias backen
 
 // aliasAllowsFingerprint reports whether the alias owner permits a client with this key fingerprint.
 func aliasAllowsFingerprint(owner *utils.SSHConnection, fingerprint string) bool {
-	for _, allowed := range owner.TCPAliasesAllowedUsers {
+	for _, allowed := range owner.Options().TCPAliasesAllowedUsers {
 		if allowed == "any" || (allowed != "" && fingerprint != "" && allowed == fingerprint) {
 			return true
 		}
