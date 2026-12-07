@@ -1136,3 +1136,97 @@ Varianti:
 - **Con `sshpass`**: solo come wrapper in `AUTOSSH_PATH` (`exec sshpass -f …/pass ssh "$@"`),
   mai `sshpass autossh …`, che fornisce la password solo alla prima connessione e poi va in loop.
 - **Docker**: `SISH_PASSWORD` nel container, senza script da creare ([§7.7](#77-autenticazione-con-password-sish_password)).
+
+### 10.6 Docker Compose: tunnel HTTPS con password
+
+`https://nginx.sish.adiprint.it` → `localhost:8080` della macchina, autenticazione con `SISH_PASSWORD`.
+
+```yaml
+services:
+  sish-nginx:
+    image: sish-client:latest
+    container_name: sish-nginx
+    network_mode: host
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      SISH_PASSWORD: "mysuperpassword"
+      AUTOSSH_GATETIME: "0"
+      AUTOSSH_POLL: "30"
+      AUTOSSH_MAXSTART: "-1"
+      AUTOSSH_LOGLEVEL: "6"
+      AUTOSSH_LOGFILE: /dev/stderr
+    command: >-
+      -n -T -p 443 -l fabio-a1
+      -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null
+      -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
+      -o ExitOnForwardFailure=yes -o ControlMaster=no -o ControlPath=none
+      -R nginx:80:localhost:8080
+      sish.adiprint.it
+```
+
+- Nessun volume e nessun `-i`. Con `SISH_PASSWORD` impostata l'entrypoint usa l'askpass interno
+  e antepone `-o BatchMode=no -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1`
+  ([§7.7](#77-autenticazione-con-password-sish_password)).
+- `-l fabio-a1`: nome libero, con la password sish lo usa solo nei log.
+- In Compose un `$` nella password va scritto `$$`. La password è visibile in `docker inspect`
+  e nel file: `chmod 600 docker-compose.yml`, oppure `SISH_PASSWORD: ${SISH_PASSWORD}` con il valore in `.env`.
+- Nei log all'avvio compare `autenticazione: password (SISH_PASSWORD)`.
+
+### 10.7 Docker Compose: tunnel HTTPS con chiave
+
+Stesso tunnel, autenticazione con chiave privata montata.
+
+```yaml
+services:
+  sish-nginx:
+    image: sish-client:latest
+    container_name: sish-nginx
+    network_mode: host
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      AUTOSSH_GATETIME: "0"
+      AUTOSSH_POLL: "30"
+      AUTOSSH_MAXSTART: "-1"
+      AUTOSSH_LOGLEVEL: "6"
+      AUTOSSH_LOGFILE: /dev/stderr
+    volumes:
+      - /home/myuser/.ssh/id_ed25519:/keys/id:ro
+    command: >-
+      -n -T -p 443 -l fabio -i /root/.ssh/id_sish
+      -o IdentitiesOnly=yes -o BatchMode=yes
+      -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null
+      -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
+      -o ExitOnForwardFailure=yes -o ControlMaster=no -o ControlPath=none
+      -R nginx:80:localhost:8080
+      sish.adiprint.it
+```
+
+- La chiave si monta in `/keys/id`. L'entrypoint la copia in `/root/.ssh/id_sish` con permessi
+  `600`, ed è quel percorso che va in `-i`, non quello dell'host.
+- La chiave pubblica corrispondente deve stare in `pubkeys/` sul server. Per le navi meglio una
+  chiave dedicata per nave ([§6.1](#61-preparazione-una-volta-per-nave)) invece della chiave
+  personale `~/.ssh/id_ed25519`.
+- `BatchMode=yes` va bene qui: con la chiave nessuna domanda interattiva.
+- Nei log all'avvio compare `autenticazione: chiave (/keys/id)`.
+
+Note comuni a 10.6 e 10.7:
+
+- Sono **alternative**: stesso `container_name` e stesso subdomain `nginx`. Insieme, il secondo
+  container non partirebbe (nome già usato) oppure, con nomi diversi, sish rifiuterebbe il
+  subdomain già occupato (`remote port forwarding failed`).
+- `-n -T` fa arrivare a `docker logs` l'URL assegnato e gli avvisi di sish ([§4.4](#44-log-cosa-si-vede)).
+- `UserKnownHostsFile=/dev/null` accetta qualsiasi chiave host e stampa
+  `Warning: Permanently added …` a ogni connessione. In produzione monta un `known_hosts`
+  fissato (`- …/known_hosts:/keys/known_hosts:ro`) e usa `-o UserKnownHostsFile=/root/.ssh/known_hosts`.
+- Avvio e controllo: `docker compose up -d`, poi `docker compose logs -f`, poi
+  `curl -I https://nginx.sish.adiprint.it`.
