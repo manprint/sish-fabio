@@ -24,6 +24,7 @@ Tutti i valori sono stati verificati su un'istanza sish locale con link simulato
 8. [Troubleshooting](#8-troubleshooting)
 9. [Limiti noti](#9-limiti-noti)
 10. [Custom Examples](#10-custom-examples)
+11. [Note della connessione (pulsante Notes)](#11-note-della-connessione-pulsante-notes)
 
 ---
 
@@ -221,6 +222,7 @@ flag sconosciuto blocca l'avvio, quindi vanno aggiunti al §2.1 solo insieme al 
 | `--service-console-redact-headers` | `Authorization,…,Set-Cookie` | La console non mostra le credenziali dei visitatori. |
 | `--service-console-max-content-length` | `1048576` | `-1` registra corpi interi fino a 64 MiB; oltre, il corpo passa senza essere registrato. |
 | `--config-watch` | `false` | Il file di config non viene più riletto da solo. Un file passato con `--config` e illeggibile ora blocca l'avvio. |
+| `--client-note-max-length` | `1024` | Lunghezza massima (caratteri) della nota che ogni nave manda con `SISH_NOTE` o `note=` e che la dashboard mostra col pulsante **Notes** ([§11](#11-note-della-connessione-pulsante-notes)). Note più lunghe vengono tagliate. `0` disattiva le note. |
 
 ---
 
@@ -775,6 +777,8 @@ docker load < sish-client.tar.gz
 | `SISH_PASSWORD` | (vuota) | Se impostata, autenticazione a password al posto della chiave ([§7.7](#77-autenticazione-con-password-sish_password)). |
 | `SISH_PASSWORD_FILE` | (vuota) | Path di un file montato che contiene la password (prima riga). Ha la precedenza su `SISH_PASSWORD` e non espone la password in `docker inspect`. Se è impostata ma il file non è leggibile, il container esce con 66. |
 | `SSH_KNOWN_HOSTS_FILE` | `/keys/known_hosts` | `known_hosts` fissato, facoltativo ma consigliato. Se manca la chiave host viene accettata al primo avvio e il log lo segnala. |
+| `SISH_NOTE` | (vuota) | Nota della connessione, mostrata dal pulsante **Notes** della dashboard. L'entrypoint aggiunge `-o SendEnv=SISH_NOTE`. Accetta `\n` per andare a capo ([§11](#11-note-della-connessione-pulsante-notes)). |
+| `SISH_NOTE_FILE` | (vuota) | Path di un file montato con la nota, anche su più righe. Ha la precedenza su `SISH_NOTE`. Se è impostata ma il file non è leggibile, il container esce con 66. |
 
 ### 7.4 Volumi e rete
 
@@ -1013,15 +1017,23 @@ e `AUTOSSH_PORT=0`, che equivale a `-M 0`. Usano anche `StrictHostKeyChecking=no
 `UserKnownHostsFile=/dev/null`: comodi per le prove, ma accettano qualsiasi chiave host.
 In produzione conviene un `known_hosts` fissato ([§4.1](#41-opzioni-ssh)).
 
+**Note (pulsante Notes della dashboard, [§11](#11-note-della-connessione-pulsante-notes))**: gli
+esempi che aprono una connessione verso sish (10.1, 10.2, 10.5–10.8) passano anche una nota con
+`SISH_NOTE` + `-o SendEnv=SISH_NOTE`. La nota è facoltativa: togliendo le due parti l'esempio
+funziona uguale, e un server senza la funzione note la ignora. 10.3 e 10.4 non possono avere
+nota (vedi le loro note).
+
 ### 10.1 Nave: pubblica l'alias `myalias:2211` → `sshd` locale
 
 ```bash
+SISH_NOTE='Nave myalias\nsshd locale via alias myalias:2211' \
 AUTOSSH_GATETIME=0 \
 AUTOSSH_POLL=30 \
 AUTOSSH_MAXSTART=-1 \
 AUTOSSH_LOGLEVEL=6 \
 AUTOSSH_PORT=0 \
 autossh -t -p 443 -o IdentitiesOnly=yes -o BatchMode=yes \
+-o SendEnv=SISH_NOTE \
 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
 -o ConnectTimeout=30 -o ServerAliveInterval=15 \
 -o ServerAliveCountMax=4 -o ExitOnForwardFailure=yes \
@@ -1033,16 +1045,23 @@ autossh -t -p 443 -o IdentitiesOnly=yes -o BatchMode=yes \
   non è 80/443 ([§3](#3-tipi-di-forward)). Senza, si evita anche la finestra di 1 s ([§9](#9-limiti-noti)).
   Se il server non ha `--tcp-aliases=true`, il parametro viene semplicemente ignorato.
 - `BatchMode=yes` richiede che la chiave della nave sia in `pubkeys/` sul server.
+- `SISH_NOTE` + `-o SendEnv=SISH_NOTE`: la nota compare col pulsante **Notes**; `\n` va a capo.
+  autossh la rimanda a ogni riconnessione.
+- Senza variabile, la stessa nota con `note=`, **dopo** `tcp-alias=true`, perché `note=` prende
+  tutto il resto della riga:
+  `… sish.adiprint.it tcp-alias=true 'note=Nave myalias\nsshd locale via alias myalias:2211'`.
 
 ### 10.2 PC: porta locale `2244` → alias `myalias:2211`
 
 ```bash
+SISH_NOTE='PC Fabio\nporta locale 2244 -> myalias:2211' \
 AUTOSSH_GATETIME=0 \
 AUTOSSH_POLL=30 \
 AUTOSSH_MAXSTART=-1 \
 AUTOSSH_LOGLEVEL=6 \
 AUTOSSH_PORT=0 \
 autossh -t -p 443 -o IdentitiesOnly=yes -o BatchMode=yes \
+-o SendEnv=SISH_NOTE \
 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
 -o ConnectTimeout=30 -o ServerAliveInterval=15 \
 -o ServerAliveCountMax=4 -o ExitOnForwardFailure=yes \
@@ -1052,6 +1071,8 @@ autossh -t -p 443 -o IdentitiesOnly=yes -o BatchMode=yes \
 
 - Se l'alias non esiste (nave offline), sish chiude l'intera connessione e autossh la riapre
   ([§5.5](#55-lato-di-chi-usa-lalias)).
+- La nota vale anche per chi **usa** un alias: nella dashboard si vede chi tiene aperta la
+  porta verso la nave. La riga del client non ha route, ma il pulsante **Notes** c'è.
 
 ### 10.3 PC: sessione interattiva sulla nave tramite la porta `2244`
 
@@ -1079,6 +1100,9 @@ fabio@localhost
 - Con `UserKnownHostsFile=/dev/null` la chiave della nave non viene verificata. Alternativa:
   `-o HostKeyAlias=myalias -o UserKnownHostsFile=~/.ssh/known_hosts_navi`, che registra la
   chiave sotto il nome della nave invece che sotto `localhost:2244`.
+- **Niente nota**: questa connessione arriva allo `sshd` della nave, non a sish (passa nel
+  tunnel della 10.2). `SendEnv=SISH_NOTE` qui manderebbe la variabile allo `sshd` della nave,
+  che di norma la scarta (`AcceptEnv`). La nota di chi accede è quella della 10.2.
 
 ### 10.4 PC: accesso diretto con `ProxyJump` (senza 10.2 e 10.3)
 
@@ -1089,6 +1113,9 @@ ssh -J fabio@sish.adiprint.it:443 -p 2211 fabio@myalias
 - Nessun tunnel da tenere in piedi: ogni `ssh` apre una connessione nuova verso l'alias
   (`ssh -W myalias:2211` su sish). `myalias` lo risolve sish, non il DNS locale.
 - Richiede solo la 10.1 attiva sulla nave. Versione da `~/.ssh/config` in [§5.5](#55-lato-di-chi-usa-lalias).
+- **Niente nota**: verso sish ProxyJump apre solo un canale `-W`, senza sessione, quindi sish
+  non riceve né variabili né comandi. La connessione compare nella dashboard col pulsante
+  **Notes** disattivato. Se serve una nota, usa 10.2 + 10.3.
 
 ### 10.5 Nave: accesso con password (file `pass` + script `askpass`)
 
@@ -1127,9 +1154,11 @@ chmod 700 askpass
 **3. Comando**
 
 ```bash
+SISH_NOTE='Nave myname\nsshd locale via alias myalias:2211' \
 SSH_ASKPASS=$PWD/askpass SSH_ASKPASS_REQUIRE=force \
 AUTOSSH_GATETIME=0 AUTOSSH_POLL=30 AUTOSSH_MAXSTART=-1 AUTOSSH_LOGLEVEL=6 \
-autossh -M 0 -t -p 443 -l myname -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+autossh -M 0 -t -p 443 -l myname -o SendEnv=SISH_NOTE \
+-o PreferredAuthentications=password -o PubkeyAuthentication=no \
 -o NumberOfPasswordPrompts=1  -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null \
 -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4  \
 -o ExitOnForwardFailure=yes -o ControlMaster=no -o ControlPath=none \
@@ -1141,7 +1170,8 @@ autossh -M 0 -t -p 443 -l myname -o PreferredAuthentications=password -o PubkeyA
 | `SSH_ASKPASS=$PWD/askpass` | Percorso **assoluto** dello script (`$PWD` = cartella corrente al lancio). |
 | `SSH_ASKPASS_REQUIRE=force` | ssh usa lo script anche con un terminale disponibile, invece di chiedere la password a video. Richiede OpenSSH ≥ 8.4. |
 | `-M 0` | Obbligatorio: senza, il wrapper Debian aggiunge forward di monitoraggio che sish rifiuta ([§5.1](#51-variabili-autossh)). |
-| `-t` | Ctrl+C riconnette invece di chiudere ([§5.3](#53-modalità-a-in-primo-piano-ctrlc-riconnette)). In background: `-f -N` al posto di `-t`. |
+| `-t` | Ctrl+C riconnette invece di chiudere ([§5.3](#53-modalità-a-in-primo-piano-ctrlc-riconnette)). In background: `-f -n -T` al posto di `-t`. Con `-f -N` il tunnel funziona ma la nota non arriva, perché `-N` non apre la sessione. |
+| `SISH_NOTE`, `-o SendEnv=SISH_NOTE` | Nota della nave nella dashboard (pulsante **Notes**), rimandata da autossh a ogni riconnessione. |
 | `-l myname` | Nome utente libero: con la password sish non lo verifica, serve solo nei log. |
 | `PreferredAuthentications=password`, `PubkeyAuthentication=no` | Va dritto alla password, senza provare chiavi (dell'agent o di `~/.ssh`) che il server rifiuterebbe. |
 | `NumberOfPasswordPrompts=1` | Password sbagliata → ssh esce subito e autossh riprova, sempre più distanziato fino a 30 s. |
@@ -1158,7 +1188,8 @@ Varianti:
   caratteri speciali). La variabile non compare in `ps`.
 - **Con `sshpass`**: solo come wrapper in `AUTOSSH_PATH` (`exec sshpass -f …/pass ssh "$@"`),
   mai `sshpass autossh …`, che fornisce la password solo alla prima connessione e poi va in loop.
-- **Docker**: `SISH_PASSWORD` nel container, senza script da creare ([§7.7](#77-autenticazione-con-password-sish_password)).
+- **Docker**: `SISH_PASSWORD` (e `SISH_NOTE`) nel container, senza script da creare
+  ([§7.7](#77-autenticazione-con-password-sish_password), [§11.6](#116-docker-dockerfileclient)).
 
 ### 10.6 Docker Compose: tunnel HTTPS con password
 
@@ -1178,6 +1209,7 @@ services:
         max-file: "3"
     environment:
       SISH_PASSWORD: "mysuperpassword"
+      SISH_NOTE: "Server A1 - nginx\\nhttps://nginx.sish.adiprint.it -> localhost:8080"
       AUTOSSH_GATETIME: "0"
       AUTOSSH_POLL: "30"
       AUTOSSH_MAXSTART: "-1"
@@ -1199,6 +1231,8 @@ services:
 - In Compose un `$` nella password va scritto `$$`. La password è visibile in `docker inspect`
   e nel file: `chmod 600 docker-compose.yml`, oppure `SISH_PASSWORD: ${SISH_PASSWORD}` con il valore in `.env`.
 - Nei log all'avvio compare `autenticazione: password (SISH_PASSWORD)`.
+- `SISH_NOTE`: l'entrypoint aggiunge da solo `-o SendEnv=SISH_NOTE`, quindi nel `command` non
+  serve altro. In YAML tra virgolette doppie `\\n` arriva a sish come `\n` e diventa un a capo.
 
 ### 10.7 Docker Compose: tunnel HTTPS con chiave
 
@@ -1217,6 +1251,7 @@ services:
         max-size: "10m"
         max-file: "3"
     environment:
+      SISH_NOTE_FILE: /keys/note
       AUTOSSH_GATETIME: "0"
       AUTOSSH_POLL: "30"
       AUTOSSH_MAXSTART: "-1"
@@ -1224,6 +1259,7 @@ services:
       AUTOSSH_LOGFILE: /dev/stderr
     volumes:
       - /home/myuser/.ssh/id_ed25519:/keys/id:ro
+      - ./note.txt:/keys/note:ro
     command: >-
       -n -T -p 443 -l fabio -i /root/.ssh/id_sish
       -o IdentitiesOnly=yes -o BatchMode=yes
@@ -1241,6 +1277,15 @@ services:
   personale `~/.ssh/id_ed25519`.
 - `BatchMode=yes` va bene qui: con la chiave nessuna domanda interattiva.
 - Nei log all'avvio compare `autenticazione: chiave (/keys/id)`.
+- `SISH_NOTE_FILE`: nota letta da un file montato, comoda su più righe senza escape. Per esempio
+  `note.txt` accanto al compose:
+  ```text
+  Server A1 - nginx
+  https://nginx.sish.adiprint.it -> localhost:8080
+  Referente: Fabio
+  ```
+  Se il file non è leggibile il container esce con 66. Per cambiare la nota: modifica il
+  file e `docker compose restart`.
 
 Note comuni a 10.6 e 10.7:
 
@@ -1253,6 +1298,9 @@ Note comuni a 10.6 e 10.7:
   fissato (`- …/known_hosts:/keys/known_hosts:ro`) e usa `-o UserKnownHostsFile=/root/.ssh/known_hosts`.
 - Avvio e controllo: `docker compose up -d`, poi `docker compose logs -f`, poi
   `curl -I https://nginx.sish.adiprint.it`.
+- Nota: nei log all'avvio compare `nota: inviata con SendEnv=SISH_NOTE (SISH_NOTE)` (10.6)
+  oppure `(/keys/note)` (10.7), e poi il messaggio di sish `Note for connection set to: …`.
+  `SISH_NOTE` e `SISH_NOTE_FILE` vanno bene con entrambe le autenticazioni.
 
 ### 10.8 Nave con systemd + `sshpass` (password in chiaro, senza autossh)
 
@@ -1279,12 +1327,15 @@ SISH_PASSWORD="${SISH_PASSWORD:-aaaaaaaaaaaaaaaaaa}"
 SISH_REMOTE_SERVER="${SISH_REMOTE_SERVER:-sish.seastream.it}"
 SISH_REMOTE_PORT="${SISH_REMOTE_PORT:-443}"
 SISH_USER="${SISH_USER:-streambox-archimede}"
+# Nota mostrata dal pulsante Notes della dashboard (§11); \n va a capo.
+export SISH_NOTE="${SISH_NOTE:-Streambox Archimede\nSSH della nave via alias}"
 
 SISH_TCP_ALIAS="streambox-archimede-ssh:2222"
 SISH_LOCAL_FORWARD="localhost:22"
 
 exec sshpass -p "${SISH_PASSWORD}" ssh -n -T -p "${SISH_REMOTE_PORT}" \
     -l "${SISH_USER}" \
+    -o SendEnv=SISH_NOTE \
     -o PreferredAuthentications=password \
     -o PubkeyAuthentication=no \
     -o StrictHostKeyChecking=no \
@@ -1331,6 +1382,7 @@ journalctl -u sish-tunnel.service -f      # messaggi di sish e di ssh
 | `sshpass -p` senza autossh | Ogni riconnessione è un nuovo avvio dello script, quindi la password arriva sempre. Il problema di [§10.5](#105-nave-accesso-con-password-file-pass--script-askpass) (`sshpass autossh …` la fornisce solo la prima volta) qui non esiste. |
 | `-n -T` | Sessione senza pty, stdin da `/dev/null`: niente `Pseudo-terminal will not be allocated…`, e URL/avvisi di sish finiscono nel journal ([§4.4](#44-log-cosa-si-vede)). |
 | `-l streambox-archimede` | Con la password sish non verifica l'utente, ma lo mostra in console e nei log. Senza, sarebbe l'utente locale (es. `root`) per tutte le navi. |
+| `export SISH_NOTE`, `-o SendEnv=SISH_NOTE` | Nota della nave nella dashboard (pulsante **Notes**), rinviata a ogni riavvio dello script ([§11](#11-note-della-connessione-pulsante-notes)). Serve un server con il fork aggiornato; quello vecchio la ignora senza errori. |
 | `PreferredAuthentications=password`, `PubkeyAuthentication=no` | Va dritto alla password, senza provare le chiavi di `~/.ssh`. |
 | `NumberOfPasswordPrompts` | Non serve: con password sbagliata `sshpass` vede il secondo prompt ed esce con codice 5; systemd riprova. |
 | `StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null` | Scelta consapevole: nessuna gestione di `known_hosts` sulle navi. Rischio sotto. |
@@ -1385,3 +1437,175 @@ percorsi, due fix:
   2222, HTTP da nginx) continuano a funzionare.
 - Verifica dell'IP visto da sish:
   `sudo nsenter -t $(docker inspect -f '{{.State.Pid}}' sish) -n ss -tn state established`.
+
+---
+
+## 11. Note della connessione (pulsante Notes)
+
+Ogni connessione SSH può portare una **nota** di testo libero (nave, apparati, contatti…).
+L'admin console la mostra col pulsante **Notes** su ogni riga, sia nella vista *Clients*
+sia nella vista *Routes*. Il pulsante è disattivato se la connessione non ha una nota.
+
+La nota appartiene alla **connessione**, non al singolo forward: vale per tutti i forward
+aperti da quella connessione (HTTPS, TCP, TCP alias, SNI) e anche per le connessioni `-L`.
+Viene letta all'apertura della connessione: per cambiarla serve riconnettersi. ssh,
+sshpass, autossh, systemd e Docker la rimandano da soli a ogni riconnessione.
+
+Richiede un server costruito da questo fork con la funzione note. Un server più vecchio
+(compresa la produzione v4.1.2) ignora sia `SendEnv` sia `note=` senza errori, quindi i
+client si possono aggiornare prima del server.
+
+### 11.1 Due modi di passarla
+
+| Modo | Come | Quando usarlo |
+|---|---|---|
+| **Variabile `SISH_NOTE`** (consigliato) | `SISH_NOTE="…"` nell'ambiente + `-o SendEnv=SISH_NOTE` | Sempre, se il comando ha `-n -T` o `-t`. Spazi senza quoting, note su più righe, nessun limite di versione OpenSSH. |
+| **Opzione `note=`** | `… host note=testo della nota` | Quando non si può impostare una variabile d'ambiente, o con `ssh -f` senza autossh, che vuole comunque un comando. |
+
+Regole comuni:
+
+- **Non funziona con `-N`**: senza sessione ssh non manda né variabili né comandi. Usa
+  `-n -T` (già consigliato in [§4.1](#41-opzioni-ssh)).
+- `\n` va a capo, `\t` è una tabulazione, `\\` è un backslash. Valgono in entrambi i modi.
+- Lunghezza massima: `--client-note-max-length` (default `1024` caratteri). Oltre viene
+  tagliata e il client riceve un avviso. `0` sul server disattiva le note.
+- Caratteri di controllo e sequenze di terminale vengono rimossi. La dashboard mostra la
+  nota solo come testo: HTML o script non vengono mai interpretati.
+- Se arrivano entrambe, vince `note=`. Un `note=` vuoto cancella la nota.
+- Il client vede la conferma nei suoi log (`Note for connection set to: …`, con gli a capo
+  scritti come `\n`), oppure il record JSON `option set` / `option: note` con `log-format=json`.
+
+**`note=` prende tutto il resto della riga**, quindi va messo **per ultimo**: tutto quello
+che segue fa parte della nota, anche cose come `tcp-alias=true`. Le opzioni prima di `note=`
+valgono normalmente:
+
+```bash
+ssh … host tcp-alias=true note=Nave Archimede ponte
+#          └─ opzione ─┘  └──────── nota ────────┘
+```
+
+Gli spazi multipli si comprimono, perché la shell locale separa le parole. Per tenerli
+metti le virgolette: `'note=a   b'`.
+
+### 11.2 ssh
+
+```bash
+SISH_NOTE='Nave Archimede\nNVR 192.168.1.10' \
+ssh -n -T -p 443 -l barca1 -o SendEnv=SISH_NOTE \
+  -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+  -o ExitOnForwardFailure=yes -o ControlMaster=no -o ControlPath=none \
+  -R barca1-ssh:22:localhost:22 sish.adiprint.it
+```
+
+Con `note=`:
+
+```bash
+ssh -n -T -p 443 -l barca1 … -R barca1-ssh:22:localhost:22 sish.adiprint.it \
+  note=Nave Archimede\\nNVR 192.168.1.10
+```
+
+Qui `\\n` serve perché la shell, senza virgolette, toglie un backslash. Con le virgolette
+basta `'note=Nave Archimede\nNVR 192.168.1.10'`.
+
+### 11.3 sshpass
+
+sshpass passa l'ambiente a ssh, quindi non cambia niente:
+
+```bash
+export SISH_NOTE='Nave Archimede\nponte di comando'
+exec sshpass -p "${SISH_PASSWORD}" ssh -n -T -p 443 -l streambox-archimede \
+  -o SendEnv=SISH_NOTE -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+  … -R streambox-archimede-ssh:2222:localhost:22 sish.seastream.it
+```
+
+Esempio completo con systemd in [§10.8](#108-nave-con-systemd--sshpass-password-in-chiaro-senza-autossh).
+
+### 11.4 autossh
+
+autossh passa l'ambiente a ogni ssh che avvia, quindi la nota arriva a ogni riconnessione:
+
+```bash
+SISH_NOTE='Nave Archimede' AUTOSSH_GATETIME=0 AUTOSSH_POLL=30 \
+autossh -M 0 -n -T -p 443 -l barca1 -o SendEnv=SISH_NOTE \
+  -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+  -o ExitOnForwardFailure=yes -o ControlMaster=no -o ControlPath=none \
+  -R barca1:80:localhost:8080 sish.adiprint.it
+```
+
+Nella modalità B usa `-f -n -T` al posto di `-f -N`. autossh gestisce `-f` da solo e non lo
+passa a ssh, quindi non serve un comando e `SendEnv` funziona (verificato).
+
+Con `ssh -f` senza autossh serve invece un comando (`Cannot fork into background without a
+command to execute`). Metti `note=…` in fondo, oppure una parola qualsiasi senza `=`, come
+`true`, che sish ignora.
+
+### 11.5 systemd (template `sish-tunnel@.service`)
+
+La nota va in una riga a parte del file `.env` dell'istanza. Così può contenere spazi,
+che `$SSH_ARGS` non ammette ([§6.2](#62-unit-template)):
+
+```bash
+# /etc/sish-tunnel/barca1.env
+SISH_NOTE='Nave Archimede\nNVR 192.168.1.10, router 192.168.1.1'
+SSH_ARGS=-n -T \
+  -p 443 -l barca1 -i /etc/sish-tunnel/barca1.key \
+  -o SendEnv=SISH_NOTE \
+  -o IdentitiesOnly=yes -o BatchMode=yes \
+  …
+  sish.adiprint.it
+```
+
+systemd esporta ogni variabile di `EnvironmentFile`, quindi ssh trova `SISH_NOTE` senza
+altre modifiche alla unit.
+
+- **Virgolette obbligatorie se usi `\n`** (singole o doppie). Senza virgolette systemd toglie
+  il backslash: `SISH_NOTE=a\nb` arriva come `anb` (verificato con `systemd-run`).
+- Con le virgolette il `\n` arriva com'è e sish lo trasforma in un a capo.
+
+### 11.6 Docker (`Dockerfile.client`)
+
+Basta impostare `SISH_NOTE`: l'entrypoint aggiunge da solo `-o SendEnv=SISH_NOTE`. Per note
+lunghe o su più righe conviene un file montato con `SISH_NOTE_FILE`.
+
+```yaml
+services:
+  sish-barca1:
+    image: sish-client:latest
+    network_mode: host
+    restart: always
+    environment:
+      SISH_PASSWORD: "miasuperpassword"
+      SISH_NOTE: "Nave Archimede\\nNVR 192.168.1.10"
+      # oppure: SISH_NOTE_FILE: /keys/note
+    # volumes:
+    #   - /etc/sish-tunnel/barca1.note:/keys/note:ro
+    command: >-
+      -n -T -p 443 -l barca1
+      -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
+      -o ExitOnForwardFailure=yes -o ControlMaster=no -o ControlPath=none
+      -R barca1:80:localhost:8080
+      sish.adiprint.it
+```
+
+- In YAML tra virgolette doppie `\\n` diventa `\n`, che sish trasforma in un a capo. Tra
+  virgolette singole basta `'…\n…'`. `"…\n…"` mette già un vero a capo, e va bene lo stesso.
+- In Compose un `$` va scritto `$$`.
+- Nei log all'avvio compare `nota: inviata con SendEnv=SISH_NOTE (SISH_NOTE)`, oppure il
+  path del file.
+- Con `docker run`: `-e SISH_NOTE='Nave Archimede\nNVR'` oppure
+  `-v ./barca1.note:/keys/note:ro -e SISH_NOTE_FILE=/keys/note`.
+
+### 11.7 Verifica
+
+- Log del client: `Note for connection set to: …`.
+- Log del server: `msg="note set" source=env|exec note=…`.
+- Dashboard: pulsante **Notes** sulla riga della nave, attivo, e pannello con il testo e il
+  pulsante Copy. Il filtro di ricerca cerca anche nel testo delle note.
+- API: `curl -s -H 'x-authorization: <token>' https://<dominio>/_sish/api/clients | jq '.clients[] | {user, note}'`.
+
+| Sintomo | Causa |
+|---|---|
+| Pulsante Notes disattivato | Il client usa `-N`, manca `-o SendEnv=SISH_NOTE`, la variabile non è esportata, oppure il server è vecchio o ha `--client-note-max-length=0`. |
+| `Notes are turned off on this server. The note was ignored.` | Server con `--client-note-max-length=0`. |
+| `Note is longer than N characters…` | Nota oltre il limite: è stata tagliata. |
+| Parte delle opzioni finisce nella nota | Opzioni scritte dopo `note=`: spostale prima. |

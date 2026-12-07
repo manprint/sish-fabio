@@ -14,6 +14,11 @@
 #     (consigliato: non compare in `docker inspect` ne' in /proc/1/environ),
 #     oppure impostare SISH_PASSWORD; la chiave non serve e le opzioni
 #     password vengono anteposte agli argomenti (con ssh vince il primo -o)
+#
+# Nota (pulsante Notes della dashboard di sish):
+#   - SISH_NOTE="testo" oppure SISH_NOTE_FILE=/keys/note (file montato, utile
+#     per note su piu' righe; in SISH_NOTE vanno bene anche gli escape \n)
+#   - viene aggiunto -o SendEnv=SISH_NOTE: la nota parte a ogni (ri)connessione
 
 ARG ALPINE_VERSION=3.25
 FROM alpine:${ALPINE_VERSION}
@@ -77,6 +82,21 @@ if [ -s "$SSH_KNOWN_HOSTS_FILE" ]; then
 else
     echo "attenzione: $SSH_KNOWN_HOSTS_FILE assente, host key accettata al primo avvio" >&2
     touch /root/.ssh/known_hosts
+fi
+
+# Nota per la dashboard di sish: passata come variabile d'ambiente, senza quoting.
+if [ -n "${SISH_NOTE_FILE:-}" ]; then
+    if [ ! -r "$SISH_NOTE_FILE" ]; then
+        echo "SISH_NOTE_FILE non leggibile: $SISH_NOTE_FILE" >&2
+        exit 66
+    fi
+    SISH_NOTE=$(cat "$SISH_NOTE_FILE")
+fi
+
+if [ -n "${SISH_NOTE:-}" ]; then
+    export SISH_NOTE
+    echo "nota: inviata con SendEnv=SISH_NOTE (${SISH_NOTE_FILE:-SISH_NOTE})" >&2
+    set -- -o SendEnv=SISH_NOTE "$@"
 fi
 
 exec autossh -M 0 "$@"

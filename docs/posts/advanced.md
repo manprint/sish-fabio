@@ -98,6 +98,31 @@ Every record has `time`, `level` and `msg`, plus fields that depend on the
 message. When the server sends request logs to clients (`--log-to-client`),
 they arrive as `http request` and `accepted connection` records.
 
+# Connection notes
+
+A client can attach a free text note to its connection. The admin console shows
+it with the **Notes** button on the client's rows, in both the Clients and the
+Routes view. The note belongs to the connection, so it covers every forward the
+connection opens.
+
+Send it as the `SISH_NOTE` environment variable:
+
+```bash
+SISH_NOTE='Office router\nrack 2' ssh -o SendEnv=SISH_NOTE -R 80:localhost:3000 tuns.sh
+```
+
+or with the `note=` option, which takes the rest of the command and so goes last:
+
+```bash
+ssh -R 80:localhost:3000 tuns.sh tcp-alias=true note=Office router rack 2
+```
+
+- `\n` starts a new line, `\t` is a tab and `\\` is a backslash.
+- A note given with `note=` replaces one sent with `SISH_NOTE`. An empty `note=` clears it.
+- `ssh -N` opens no session, so it can't send a note.
+- Notes are cut to `--client-note-max-length` characters (default 1024). `0` turns them off.
+- Control characters are removed, and the console shows the note as plain text.
+
 # Load balancing
 
 sish can load balance any type of forwarded connection, but this needs to be

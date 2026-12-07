@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/antoniomika/sish/utils"
 	"github.com/logrusorgru/aurora"
@@ -61,7 +62,35 @@ const (
 
 	// logFormatPrefix defines whether messages to the client are text or json.
 	logFormatPrefix = "log-format"
+
+	// notePrefix sets the note of the connection. It takes the rest of the
+	// command, spaces included, so it goes last.
+	notePrefix = "note"
 )
+
+// splitNote splits an exec command into its options and the note given with
+// note=, which runs to the end of the command. ok is false if there is no note.
+func splitNote(command string) (options string, note string, ok bool) {
+	prefix := notePrefix + commandSplitter
+
+	// Options are found as strings.Fields finds them, so the note can only
+	// start where an option would.
+	inField := false
+	for i, r := range command {
+		if unicode.IsSpace(r) {
+			inField = false
+			continue
+		}
+
+		if !inField && strings.HasPrefix(command[i:], prefix) {
+			return command[:i], command[i+len(prefix):], true
+		}
+
+		inField = true
+	}
+
+	return command, "", false
+}
 
 // handleSession handles the channel when a user requests a session.
 // This is how we send console messages.
@@ -121,8 +150,31 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 	}()
 
 	go func() {
+		// A note sent with env comes before the shell or exec request, so the
+		// client is told about it after that request, in the format it asked for.
+		pendingNote := noteResult{}
+
 		for req := range requests {
 			switch req.Type {
+			case "env":
+				envMsg := struct{ Name, Value string }{}
+				accepted := false
+
+				if err := ssh.Unmarshal(req.Payload, &envMsg); err == nil && envMsg.Name == utils.NoteEnv {
+					opts := sshConn.Options()
+					pendingNote = applyNote(sshConn, &opts, envMsg.Value, "env", utils.NoteMaxLength())
+					if pendingNote.set {
+						sshConn.SetOptions(opts)
+						accepted = true
+					}
+				}
+
+				if err := req.Reply(accepted, nil); err != nil {
+					slog.Error(
+						"error replying to socket request",
+						"err", err,
+					)
+				}
 			case "shell":
 				err := req.Reply(true, nil)
 				if err != nil {
@@ -133,6 +185,8 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 				}
 
 				sendWelcome()
+				announceNote(sshConn, sshConn.Options().Note, pendingNote)
+				pendingNote = noteResult{}
 				sshConn.ExecReceived()
 			case "exec":
 				execMsg := struct{ Command string }{}
@@ -152,7 +206,9 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 					continue
 				}
 
-				commandFlags := strings.Fields(execMsg.Command)
+				// Words after note= belong to the note, never to the options.
+				optionsCommand, rawNote, hasNote := splitNote(execMsg.Command)
+				commandFlags := strings.Fields(optionsCommand)
 
 				for _, commandFlag := range commandFlags {
 					if command, param, ok := strings.Cut(commandFlag, commandSplitter); ok && command == logFormatPrefix {
@@ -430,7 +486,13 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 					}
 				}
 
+				if hasNote {
+					pendingNote = applyNote(sshConn, &opts, rawNote, "exec", utils.NoteMaxLength())
+				}
+
 				sshConn.SetOptions(opts)
+				announceNote(sshConn, opts.Note, pendingNote)
+				pendingNote = noteResult{}
 
 				// Options read when a forward is bound only reach forwards bound from now on.
 				if len(lateBindOptions) > 0 && sshConn.ListenerCount() != 0 {
@@ -469,6 +531,80 @@ func handleSession(newChannel ssh.NewChannel, sshConn *utils.SSHConnection, stat
 			}
 		}
 	}()
+}
+
+// noteResult is what became of a note the client sent.
+type noteResult struct {
+	// set is true if the note was stored.
+	set bool
+	// cut is true if the note was too long and was cut.
+	cut bool
+	// ignored is true if notes are turned off.
+	ignored bool
+	// maxLen is the most characters a note could have.
+	maxLen int
+}
+
+// applyNote cleans a note the client sent with env or exec (source), cuts it
+// to maxLen characters and stores it in opts. maxLen 0 or less means notes are
+// turned off, and the note is ignored.
+func applyNote(sshConn *utils.SSHConnection, opts *utils.SessionOptions, raw string, source string, maxLen int) noteResult {
+	if maxLen <= 0 {
+		sshConn.Logger().Debug(
+			"note ignored, notes are turned off",
+			"source", source,
+		)
+		return noteResult{ignored: true}
+	}
+
+	note, cut := utils.CleanNote(raw, maxLen)
+	opts.Note = note
+
+	sshConn.Logger().Info(
+		"note set",
+		"source", source,
+		"note", note,
+		"cut", cut,
+	)
+
+	return noteResult{set: true, cut: cut, maxLen: maxLen}
+}
+
+// announceNote tells the client what became of the note it sent, if it sent one.
+func announceNote(sshConn *utils.SSHConnection, note string, result noteResult) {
+	switch {
+	case result.ignored:
+		sshConn.SendLog(
+			slog.LevelWarn,
+			"Notes are turned off on this server. The note was ignored.",
+			"note ignored",
+			"option", notePrefix,
+		)
+	case result.set:
+		if result.cut {
+			sshConn.SendLog(
+				slog.LevelWarn,
+				fmt.Sprintf("Note is longer than %d characters. Only the first %d were kept.", result.maxLen, result.maxLen),
+				"note cut",
+				"option", notePrefix,
+				"maxLength", result.maxLen,
+			)
+		}
+
+		text := "Note for connection cleared"
+		if note != "" {
+			// Line breaks stay escaped so the note is one line on the client's terminal.
+			text = fmt.Sprintf("Note for connection set to: %s", strings.ReplaceAll(note, "\n", `\n`))
+		}
+
+		sshConn.SendLog(
+			slog.LevelInfo,
+			text,
+			"option set",
+			"option", notePrefix,
+			"value", note,
+		)
+	}
 }
 
 // handleAlias is used when handling a SSH connection to attach to an alias

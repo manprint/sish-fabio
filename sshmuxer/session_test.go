@@ -18,6 +18,15 @@ import (
 func startTestServer(t *testing.T) string {
 	t.Helper()
 
+	addr, _ := startTestServerWithState(t)
+	return addr
+}
+
+// startTestServerWithState starts a test server and returns its address and
+// the state its connections are kept in.
+func startTestServerWithState(t *testing.T) (string, *utils.State) {
+	t.Helper()
+
 	sshConfig := utils.GetSSHConfig()
 	state := utils.NewState()
 
@@ -37,7 +46,7 @@ func startTestServer(t *testing.T) string {
 		}
 	}()
 
-	return listener.Addr().String()
+	return listener.Addr().String(), state
 }
 
 func dialTestServer(t *testing.T, addr string) *ssh.Client {

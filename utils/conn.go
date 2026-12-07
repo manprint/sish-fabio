@@ -34,6 +34,8 @@ type SessionOptions struct {
 	AutoClose              bool
 	ForceHTTPS             bool
 	Deadline               *time.Time
+	// Note is free text the client sets with SISH_NOTE or note=, shown in the admin console.
+	Note string
 }
 
 // DefaultSessionOptions returns the options of a client that has not set any.

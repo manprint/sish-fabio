@@ -30,6 +30,7 @@ cleanup-unauthed: true
 cleanup-unauthed-timeout: 30s
 cleanup-unbound: false
 cleanup-unbound-timeout: 5s
+client-note-max-length: 1024
 config: config.yml
 config-watch: false
 debug: false

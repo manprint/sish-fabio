@@ -47,6 +47,8 @@ func TestMain(m *testing.M) {
 	viper.Set("idle-connection", false)
 	viper.Set("welcome-message", "welcome")
 	viper.Set("session-options-timeout", time.Second)
+	// Long enough for every note the tests send but TestNoteCut's.
+	viper.Set("client-note-max-length", 64)
 
 	utils.Setup()
 

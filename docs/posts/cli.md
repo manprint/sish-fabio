@@ -55,6 +55,7 @@ Flags:
       --cleanup-unauthed-timeout duration                       Duration a client has to finish the SSH handshake and authenticate before its connection is closed (default 30s)
       --cleanup-unbound                                         Cleanup unbound (unforwarded) SSH connections after a set timeout
       --cleanup-unbound-timeout duration                        Duration to wait before cleaning up an unbound (unforwarded) connection (default 5s)
+      --client-note-max-length int                              The max length in characters of the note a client gives its connection with the SISH_NOTE environment variable (ssh -o SendEnv=SISH_NOTE) or the note= option, shown in the admin console. Longer notes are cut. 0 turns notes off (default 1024)
   -c, --config string                                           Config file. sish exits if a config file passed here, or the default one if it exists, can't be read (default "config.yml")
       --config-watch                                            Reload the config file when it changes. Only values read while running pick up the change, and a reload races with requests reading the config
       --debug                                                   Enable debugging information

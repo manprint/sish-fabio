@@ -36,6 +36,14 @@
     .type-Alias { color: var(--purple); }
     .type-TCP { color: var(--green); }
 
+    td.actions .btn + .btn { margin-left: 6px; }
+
+    tr.notes > td { padding: 0; background: var(--bg); }
+    .note-panel { padding: 12px 16px 16px 40px; display: grid; gap: 8px; }
+    .note-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--muted); font-size: 12.5px; }
+    .note-head .mono { color: var(--text); }
+    .note-text { margin: 0; padding: 10px 12px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
+
     .copy { border: 0; background: none; padding: 0 4px; color: var(--faint); cursor: pointer; font-size: 12px; }
     .copy:hover { color: var(--hover); }
 
@@ -48,6 +56,7 @@
         .hide-sm { display: none; }
         .show-sm { display: block; }
         .routes-inner { padding: 12px; }
+        .note-panel { padding: 12px; }
         .input { width: 100%; }
     }
 </style>
@@ -118,7 +127,7 @@
 
     const TYPE_ORDER = ["HTTP", "TCP", "Alias"];
 
-    const state = { view: location.hash === "#routes" ? "routes" : "clients", clients: [], expanded: new Set(), confirming: null, match: null, loadedAt: null, busy: false };
+    const state = { view: location.hash === "#routes" ? "routes" : "clients", clients: [], expanded: new Set(), notes: new Set(), confirming: null, match: null, loadedAt: null, busy: false };
 
     const els = {
         stats: document.getElementById("stats"),
@@ -165,12 +174,12 @@
 
     function matches(client) {
         if (!state.match) return true;
-        return state.match([client.remoteAddr, client.user, client.pubKeyFingerprint, client.version, ...client.routes.map((r) => `${r.name} ${r.targets.join(" ")}`)].join(" "));
+        return state.match([client.remoteAddr, client.user, client.pubKeyFingerprint, client.version, client.note, ...client.routes.map((r) => `${r.name} ${r.targets.join(" ")}`)].join(" "));
     }
 
     function routeMatches(route, client) {
         if (!state.match) return true;
-        return state.match([route.type, route.name, ...route.targets, client.remoteAddr, client.user].join(" "));
+        return state.match([route.type, route.name, ...route.targets, client.remoteAddr, client.user, client.note].join(" "));
     }
 
     function confirmButton(key, label, action) {
@@ -243,6 +252,38 @@
         ];
     }
 
+    // The note is text the client sent: it only ever reaches the page as textContent.
+    function notesButton(key, client) {
+        const open = state.notes.has(key) && Boolean(client.note);
+        return h("button", {
+            type: "button",
+            class: `btn small${open ? " primary" : ""}`,
+            "aria-pressed": String(open),
+            disabled: !client.note,
+            title: client.note ? "Show the note the client sent" : "The client sent no note",
+            onclick: (ev) => {
+                ev.stopPropagation();
+                toggleNotes(key);
+            },
+        }, "Notes");
+    }
+
+    function notesRow(client) {
+        return h("tr", { class: "notes" }, h("td", { colspan: "6" }, h("div", { class: "note-panel" },
+            h("div", { class: "note-head" },
+                h("span", { text: "Note from" }),
+                h("span", { class: "mono", text: client.user || client.remoteAddr }),
+                h("span", { class: "mono faint", text: client.remoteAddr }),
+                h("button", {
+                    type: "button",
+                    class: "copy",
+                    title: "Copy the note",
+                    "aria-label": "Copy the note",
+                    onclick: () => copyText(client.note).then(() => toast("Copied")).catch(() => toast("Couldn't copy to the clipboard", "error")),
+                }, "Copy")),
+            h("pre", { class: "note-text", text: client.note }))));
+    }
+
     function routeDisconnect(client, route) {
         return confirmButton(`route:${client.key}:${route.kind}:${route.name}`, "Disconnect", () => disconnectRoute(route));
     }
@@ -285,14 +326,18 @@
             return;
         }
 
-        els.routes.replaceChildren(...visible.map(({ client, route }) => h("tr", {},
-            h("td", {}, h("span", { class: `badge type-${route.type}`, text: route.type })),
-            routeAddress(route, h("div", { class: "route-client show-sm" }, clientLink(client))),
-            h("td", { class: "mono muted hide-sm", text: route.targets.join(", ") }),
-            h("td", { class: "hide-sm" }, clientLink(client)),
-            h("td", { class: "hide-sm mono", title: client.connectedAt ? client.connectedAt.toLocaleString() : "", text: client.connectedAt ? since(client.connectedAt) : "" }),
-            h("td", { class: "actions" }, routeDisconnect(client, route)),
-        )));
+        els.routes.replaceChildren(...visible.flatMap(({ client, route }) => {
+            const notesKey = `route:${client.key}:${route.kind}:${route.name}`;
+            const row = h("tr", {},
+                h("td", {}, h("span", { class: `badge type-${route.type}`, text: route.type })),
+                routeAddress(route, h("div", { class: "route-client show-sm" }, clientLink(client))),
+                h("td", { class: "mono muted hide-sm", text: route.targets.join(", ") }),
+                h("td", { class: "hide-sm" }, clientLink(client)),
+                h("td", { class: "hide-sm mono", title: client.connectedAt ? client.connectedAt.toLocaleString() : "", text: client.connectedAt ? since(client.connectedAt) : "" }),
+                h("td", { class: "actions" }, notesButton(notesKey, client), routeDisconnect(client, route)),
+            );
+            return state.notes.has(notesKey) && client.note ? [row, notesRow(client)] : [row];
+        }));
     }
 
     function render() {
@@ -336,9 +381,10 @@
                 h("td", { class: "hide-sm" }, client.pubKeyFingerprint ? copyable(client.pubKeyFingerprint) : h("span", { class: "faint", text: "none" })),
                 h("td", { class: "hide-sm mono", title: client.connectedAt ? client.connectedAt.toLocaleString() : "", text: client.connectedAt ? since(client.connectedAt) : "" }),
                 h("td", { class: "hide-sm" }, client.routes.length ? client.routes.map((r) => h("span", { class: `badge type-${r.type}`, style: "margin-right:4px", text: r.type })) : h("span", { class: "faint", text: "none" })),
-                h("td", { class: "actions" }, confirmButton(`client:${client.key}`, "Disconnect", () => disconnectClient(client))),
+                h("td", { class: "actions" }, notesButton(`client:${client.key}`, client), confirmButton(`client:${client.key}`, "Disconnect", () => disconnectClient(client))),
             ));
             if (open) rows.push(routesRow(client));
+            if (state.notes.has(`client:${client.key}`) && client.note) rows.push(notesRow(client));
         }
         els.clients.replaceChildren(...rows);
     }
@@ -353,6 +399,12 @@
     function showClient(key) {
         state.expanded.add(key);
         state.view = "clients";
+        render();
+    }
+
+    function toggleNotes(key) {
+        if (state.notes.has(key)) state.notes.delete(key);
+        else state.notes.add(key);
         render();
     }
 

@@ -473,6 +473,7 @@ func (c *WebConsole) HandleClients(proxyUrl string, g *gin.Context) {
 			"pubKey":            pubKey,
 			"pubKeyFingerprint": pubKeyFingerprint,
 			"connectedAt":       sshConn.ConnectedAt,
+			"note":              sshConn.Options().Note,
 			"listeners":         listeners,
 			"routeListeners":    routeListeners,
 		}
