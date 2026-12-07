@@ -3,8 +3,12 @@
 # Client autossh per tunnel sish da reti instabili (Starlink/5G).
 # Documentazione completa: docs/BEST_PARAMETERS_FOR_SHIP.md
 #
-# Build (senza contesto, il Dockerfile e' autosufficiente):
-#   docker build -t sish-client:latest - < Dockerfile.client
+# Immagine pubblicata (multi-arch amd64/arm64/arm/v7):
+#   docker pull ghcr.io/manprint/sish-fabio-client:v1.0.2
+#
+# Build locale (senza contesto, il Dockerfile e' autosufficiente):
+#   docker build -t ghcr.io/manprint/sish-fabio-client:v1.0.2 - < Dockerfile.client
+# Pubblicazione: vedi docs/BEST_PARAMETERS_FOR_SHIP.md §7.2
 #
 # Il CMD/command e' la lista di argomenti ssh (host incluso).
 #

@@ -25,5 +25,6 @@
 
 ## Tunnel dalle navi (Starlink/5G)
 - `docs/BEST_PARAMETERS_FOR_SHIP.md`: config server (`force-requested-*`, `ping-client 10s/50s`), client ssh/autossh (manuale, systemd, Docker), motivazioni e limiti. Regola: `T_server (~60s) ≤ T_client (ServerAlive 15×4)`.
-- `Dockerfile.client`: Alpine + autossh + tini, `command` = soli argomenti ssh. Build: `docker build -t sish-client - < Dockerfile.client`.
+- `Dockerfile.client`: Alpine + autossh + tini, `command` = soli argomenti ssh, supporta `SISH_NOTE`/`SISH_NOTE_FILE`. Pubblicata come `ghcr.io/manprint/sish-fabio-client:{vX.Y.Z,latest,sha}` (multi-arch, buildx `--push - < Dockerfile.client`, niente `-f` con stdin; comando in `docs/BEST_PARAMETERS_FOR_SHIP.md` §7.2). Pacchetto GHCR nuovo = privato: visibilità da cambiare a mano nella UI.
+- Note di connessione: `SISH_NOTE` (SendEnv) o `note=` (ultima opzione exec), flag `--client-note-max-length` (default 1024), pulsante Notes nella dashboard; doc §11.
 - Server di produzione: `sish.adiprint.it` (v4.1.2 = `a4fd30f`). Non toccarlo: test solo con sish locale.

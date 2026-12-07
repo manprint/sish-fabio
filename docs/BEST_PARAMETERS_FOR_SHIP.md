@@ -749,19 +749,75 @@ sudo systemctl restart sish-tunnel@barca1
 | Base | `alpine:3.25` (ultima disponibile al momento della stesura), parametrizzabile con `--build-arg ALPINE_VERSION=…` | Versione fissata = build riproducibili sulle navi. `ALPINE_VERSION=latest` per seguire sempre l'ultima. |
 | Pacchetti | `openssh-client-default` (OpenSSH 10.6), `autossh` (1.4g), `tini` | Il minimo indispensabile; immagine ~20 MB. |
 | PID 1 | `tini` | Inoltra i segnali ad autossh (`docker stop` = stop pulito in <1 s, `docker kill -s USR1` = riconnessione, entrambi verificati) e raccoglie gli zombie. |
-| Entrypoint `sish-client` | controlla gli argomenti; con `SISH_PASSWORD` attiva l'autenticazione a password ([§7.7](#77-autenticazione-con-password-sish_password)), altrimenti copia la chiave in `/root/.ssh/id_sish` con permessi `600`; installa `known_hosts` se montato, poi `exec autossh -M 0 "$@"` | `ssh` rifiuta chiavi con permessi aperti: la copia rende indifferenti i permessi del file montato. Il `command` contiene **solo argomenti ssh**. |
+| Entrypoint `sish-client` | controlla gli argomenti; con `SISH_PASSWORD` attiva l'autenticazione a password ([§7.7](#77-autenticazione-con-password-sish_password)), altrimenti copia la chiave in `/root/.ssh/id_sish` con permessi `600`; installa `known_hosts` se montato; con `SISH_NOTE`/`SISH_NOTE_FILE` aggiunge `-o SendEnv=SISH_NOTE` ([§11.6](#116-docker-dockerfileclient)); poi `exec autossh -M 0 "$@"` | `ssh` rifiuta chiavi con permessi aperti: la copia rende indifferenti i permessi del file montato. Il `command` contiene **solo argomenti ssh**. |
 | `ENV` di default | `AUTOSSH_*` stabili, percorsi di chiave e `known_hosts` | Funziona anche senza `-e`. Nei comandi qui sotto le variabili sono comunque esplicite. |
 
-### 7.2 Build e distribuzione
+### 7.2 Immagine pubblicata, build e distribuzione
+
+L'immagine è pubblicata su GHCR, multi-arch (`linux/amd64`, `linux/arm64`, `linux/arm/v7`):
+
+| Immagine | Tag | Note |
+|---|---|---|
+| `ghcr.io/manprint/sish-fabio-client` | `v1.0.2` | **Consigliato sulle navi**: versione fissata, con supporto note ([§11](#11-note-della-connessione-pulsante-notes)). |
+| | `latest` | Ultima pubblicata. Comoda per le prove, ma cambia a ogni rilascio. |
+| | `<sha commit>` | Commit esatto del fork da cui è costruita. |
+
+Docker scarica da solo l'architettura giusta: lo stesso nome vale su PC x86, Raspberry e
+router ARM.
 
 ```bash
-# build senza contesto: il Dockerfile è autosufficiente
-docker build -t sish-client:latest - < Dockerfile.client
-
-# navi con banda a consumo: trasferisci l'immagine invece di farla scaricare
-docker save sish-client:latest | gzip > sish-client.tar.gz
-docker load < sish-client.tar.gz
+docker pull ghcr.io/manprint/sish-fabio-client:v1.0.2
 ```
+
+> **Visibilità**: su GHCR un pacchetto nuovo nasce **privato**, e un pull anonimo risponde
+> `401 Unauthorized` / `denied`. Rendilo pubblico una volta da
+> `https://github.com/users/manprint/packages/container/sish-fabio-client/settings`
+> (*Danger Zone* → *Change visibility* → *Public*), oppure fai su ogni nave
+> `docker login ghcr.io -u manprint` con un token che abbia solo `read:packages`.
+> L'immagine del server (`ghcr.io/manprint/sish-fabio`) è già pubblica.
+
+**Navi con banda a consumo**: scarica l'immagine a terra per l'architettura della nave e
+trasferisci il file:
+
+```bash
+P=linux/arm64   # architettura della nave: linux/amd64, linux/arm64, linux/arm/v7
+docker pull --platform $P ghcr.io/manprint/sish-fabio-client:v1.0.2
+docker save --platform $P ghcr.io/manprint/sish-fabio-client:v1.0.2 | gzip > sish-fabio-client-v1.0.2.tar.gz
+# sulla nave (~6 MB)
+docker load < sish-fabio-client-v1.0.2.tar.gz
+```
+
+`--platform` serve anche in `docker save`. Con lo store containerd (`docker info` mostra
+`io.containerd.snapshotter.v1`) senza di esso il save fallisce con `content digest … not found` e produce un file vuoto
+(verificato con Docker 29.10).
+
+**Build locale** (alternativa, senza registry). Il Dockerfile è autosufficiente e non serve un contesto:
+
+```bash
+docker build -t ghcr.io/manprint/sish-fabio-client:v1.0.2 - < Dockerfile.client
+```
+
+**Pubblicare una nuova versione** (dalla radice del repo, su un tag pulito, dopo `docker login ghcr.io`):
+
+```bash
+TAG=$(git describe --tags --exact-match); SHA=$(git rev-parse HEAD)
+IMG=ghcr.io/manprint/sish-fabio-client; SRC=https://github.com/manprint/sish-fabio
+A=(); for k in "source=$SRC" "version=$TAG" "revision=$SHA" \
+  "description=autossh client for sish tunnels from unstable links (Starlink/5G), with SISH_NOTE support"; do
+  A+=(--annotation "index:org.opencontainers.image.$k" --label "org.opencontainers.image.$k"); done
+docker buildx build --builder sish-ci --platform linux/arm/v7,linux/arm64,linux/amd64 \
+  -t $IMG:$TAG -t $IMG:latest -t $IMG:$SHA "${A[@]}" --push - < Dockerfile.client
+docker buildx stop sish-ci
+```
+
+- Il builder `sish-ci` è quello di `just ci-image`: se non esiste, lancia prima `just ci-image`
+  oppure togli `--builder sish-ci`.
+- Con lo stdin (`- < Dockerfile.client`) **non** va passato `-f`: buildx rifiuterebbe con
+  `ambiguous Dockerfile source`.
+- Il pacchetto si collega al repo GitHub con `org.opencontainers.image.source`. Per un'immagine
+  multi-arch deve essere un'**annotazione dell'indice** (`--annotation index:…`): GHCR non legge
+  le label delle singole architetture, e con le sole `--label` il pacchetto resta scollegato
+  (verificato).
 
 ### 7.3 Variabili d'ambiente
 
@@ -808,7 +864,7 @@ docker run -d \
   -e AUTOSSH_LOGFILE=/dev/stderr \
   -v /etc/sish-tunnel/barca1.key:/keys/id:ro \
   -v /etc/sish-tunnel/known_hosts:/keys/known_hosts:ro \
-  sish-client:latest \
+  ghcr.io/manprint/sish-fabio-client:v1.0.2 \
   -n -T -p 443 -l barca1 -i /root/.ssh/id_sish \
   -o IdentitiesOnly=yes -o BatchMode=yes \
   -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/root/.ssh/known_hosts \
@@ -828,7 +884,7 @@ docker run -d \
 ```yaml
 services:
   sish-barca1:
-    image: sish-client:latest
+    image: ghcr.io/manprint/sish-fabio-client:v1.0.2
     container_name: sish-barca1
     network_mode: host
     restart: always
@@ -859,7 +915,7 @@ services:
 
   # alias forzato: servizio separato (connessione dedicata) con tcp-alias=true
   sish-barca1-tcpalias:
-    image: sish-client:latest
+    image: ghcr.io/manprint/sish-fabio-client:v1.0.2
     container_name: sish-barca1-tcpalias
     network_mode: host
     restart: always
@@ -908,7 +964,7 @@ Se `SISH_PASSWORD` è impostata, l'entrypoint:
 ```yaml
 services:
   sish-barca1:
-    image: sish-client:latest
+    image: ghcr.io/manprint/sish-fabio-client:v1.0.2
     container_name: sish-barca1
     network_mode: host
     restart: always
@@ -1198,7 +1254,7 @@ Varianti:
 ```yaml
 services:
   sish-nginx:
-    image: sish-client:latest
+    image: ghcr.io/manprint/sish-fabio-client:v1.0.2
     container_name: sish-nginx
     network_mode: host
     restart: always
@@ -1241,7 +1297,7 @@ Stesso tunnel, autenticazione con chiave privata montata.
 ```yaml
 services:
   sish-nginx:
-    image: sish-client:latest
+    image: ghcr.io/manprint/sish-fabio-client:v1.0.2
     container_name: sish-nginx
     network_mode: host
     restart: always
@@ -1570,7 +1626,7 @@ lunghe o su più righe conviene un file montato con `SISH_NOTE_FILE`.
 ```yaml
 services:
   sish-barca1:
-    image: sish-client:latest
+    image: ghcr.io/manprint/sish-fabio-client:v1.0.2
     network_mode: host
     restart: always
     environment:
