@@ -7,6 +7,11 @@
 #   docker build -t sish-client:latest - < Dockerfile.client
 #
 # Il CMD/command e' la lista di argomenti ssh (host incluso).
+#
+# Autenticazione:
+#   - chiave (default): montare la chiave privata in $SSH_KEY_FILE (/keys/id)
+#   - password: impostare SISH_PASSWORD; la chiave non serve e le opzioni
+#     password vengono anteposte agli argomenti (con ssh vince il primo -o)
 
 ARG ALPINE_VERSION=3.25
 FROM alpine:${ALPINE_VERSION}
@@ -23,6 +28,12 @@ ENV AUTOSSH_PORT=0 \
     SSH_KEY_FILE=/keys/id \
     SSH_KNOWN_HOSTS_FILE=/keys/known_hosts
 
+# Letto da ssh a ogni (ri)connessione tramite SSH_ASKPASS.
+COPY --chmod=0755 <<'EOF' /usr/local/bin/sish-askpass
+#!/bin/sh
+printf '%s\n' "$SISH_PASSWORD"
+EOF
+
 COPY --chmod=0755 <<'EOF' /usr/local/bin/sish-client
 #!/bin/sh
 set -eu
@@ -33,14 +44,21 @@ if [ "$#" -eq 0 ]; then
     exit 64
 fi
 
-if [ ! -r "$SSH_KEY_FILE" ]; then
-    echo "chiave privata non leggibile: $SSH_KEY_FILE (montala in sola lettura)" >&2
+install -d -m 700 /root/.ssh
+
+if [ -n "${SISH_PASSWORD:-}" ]; then
+    echo "autenticazione: password (SISH_PASSWORD)" >&2
+    export SSH_ASKPASS=/usr/local/bin/sish-askpass SSH_ASKPASS_REQUIRE=force
+    set -- -o BatchMode=no -o PreferredAuthentications=password \
+        -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 "$@"
+elif [ -r "$SSH_KEY_FILE" ]; then
+    echo "autenticazione: chiave ($SSH_KEY_FILE)" >&2
+    # Copia con permessi 600: ssh rifiuta chiavi leggibili da altri.
+    install -m 600 "$SSH_KEY_FILE" /root/.ssh/id_sish
+else
+    echo "nessuna autenticazione: monta la chiave in $SSH_KEY_FILE oppure imposta SISH_PASSWORD" >&2
     exit 66
 fi
-
-# Copia con permessi 600: ssh rifiuta chiavi leggibili da altri.
-install -d -m 700 /root/.ssh
-install -m 600 "$SSH_KEY_FILE" /root/.ssh/id_sish
 
 # known_hosts fissato (consigliato) oppure appreso al primo avvio (accept-new).
 if [ -s "$SSH_KNOWN_HOSTS_FILE" ]; then

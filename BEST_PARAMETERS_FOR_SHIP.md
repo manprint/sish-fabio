@@ -725,7 +725,7 @@ sudo systemctl restart sish-tunnel@barca1
 | Base | `alpine:3.25` (ultima disponibile al momento della stesura), parametrizzabile con `--build-arg ALPINE_VERSION=…` | Versione fissata = build riproducibili sulle navi. `ALPINE_VERSION=latest` per seguire sempre l'ultima. |
 | Pacchetti | `openssh-client-default` (OpenSSH 10.6), `autossh` (1.4g), `tini` | Il minimo indispensabile; immagine ~20 MB. |
 | PID 1 | `tini` | Inoltra i segnali ad autossh (`docker stop` = stop pulito in <1 s, `docker kill -s USR1` = riconnessione, entrambi verificati) e raccoglie gli zombie. |
-| Entrypoint `sish-client` | controlla gli argomenti, copia la chiave in `/root/.ssh/id_sish` con permessi `600`, installa `known_hosts` se montato, poi `exec autossh -M 0 "$@"` | `ssh` rifiuta chiavi con permessi aperti: la copia rende indifferenti i permessi del file montato. Il `command` contiene **solo argomenti ssh**. |
+| Entrypoint `sish-client` | controlla gli argomenti; con `SISH_PASSWORD` attiva l'autenticazione a password ([§7.7](#77-autenticazione-con-password-sish_password)), altrimenti copia la chiave in `/root/.ssh/id_sish` con permessi `600`; installa `known_hosts` se montato, poi `exec autossh -M 0 "$@"` | `ssh` rifiuta chiavi con permessi aperti: la copia rende indifferenti i permessi del file montato. Il `command` contiene **solo argomenti ssh**. |
 | `ENV` di default | `AUTOSSH_*` stabili, percorsi di chiave e `known_hosts` | Funziona anche senza `-e`. Nei comandi qui sotto le variabili sono comunque esplicite. |
 
 ### 7.2 Build e distribuzione
@@ -749,14 +749,15 @@ docker load < sish-client.tar.gz
 | `AUTOSSH_MAXSTART` | `-1` | Riavvii illimitati. |
 | `AUTOSSH_LOGLEVEL` | `6` | Livello info. |
 | `AUTOSSH_LOGFILE` | `/dev/stderr` | Log di autossh in `docker logs`; nel container non c'è syslog. |
-| `SSH_KEY_FILE` | `/keys/id` | Dove l'entrypoint cerca la chiave montata. |
+| `SSH_KEY_FILE` | `/keys/id` | Dove l'entrypoint cerca la chiave montata. Ignorata se `SISH_PASSWORD` è impostata. |
+| `SISH_PASSWORD` | (vuota) | Se impostata, autenticazione a password al posto della chiave ([§7.7](#77-autenticazione-con-password-sish_password)). |
 | `SSH_KNOWN_HOSTS_FILE` | `/keys/known_hosts` | `known_hosts` fissato, facoltativo ma consigliato. Se manca la chiave host viene accettata al primo avvio e il log lo segnala. |
 
 ### 7.4 Volumi e rete
 
 | Opzione | Perché |
 |---|---|
-| `-v …/barca1.key:/keys/id:ro` | La chiave della nave, in sola lettura. |
+| `-v …/barca1.key:/keys/id:ro` | La chiave della nave, in sola lettura. Non serve con `SISH_PASSWORD`. |
 | `-v …/known_hosts:/keys/known_hosts:ro` | La chiave host di sish, fissata ([§6.1](#61-preparazione-una-volta-per-nave)). |
 | `--network host` | `localhost` nei `-R` è la nave stessa (i suoi servizi) e i `-L` aprono porte sul `localhost` della nave, senza NAT Docker in mezzo. |
 | `--restart always` | Se autossh termina, se il demone Docker riparte o se la nave si riavvia, il container torna su. |
@@ -863,7 +864,66 @@ Lato di chi usa l'alias, con porta locale fissa: stesso schema con
 `-L localhost:5433:barca1-db:5432` al posto dei `-R`. In host mode la porta si apre
 sul `localhost` dell'host.
 
-### 7.7 Operatività
+### 7.7 Autenticazione con password (`SISH_PASSWORD`)
+
+Se `SISH_PASSWORD` è impostata, l'entrypoint:
+
+1. imposta `SSH_ASKPASS=/usr/local/bin/sish-askpass` e `SSH_ASKPASS_REQUIRE=force`. Lo script
+   stampa `$SISH_PASSWORD`, e ssh lo richiama a **ogni** riconnessione. Non serve `sshpass`, che
+   davanti ad autossh fornirebbe la password solo alla prima connessione;
+2. antepone agli argomenti
+   `-o BatchMode=no -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1`.
+   Con ssh vince il **primo** valore di ogni `-o`, quindi queste opzioni prevalgono anche se il
+   `command` contiene ancora `BatchMode=yes`;
+3. non richiede la chiave: niente volume `/keys/id`. Togli anche `-i` dal `command`, altrimenti
+   compare l'avviso innocuo `Identity file … not accessible`.
+
+```yaml
+services:
+  sish-barca1:
+    image: sish-client:latest
+    container_name: sish-barca1
+    network_mode: host
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      SISH_PASSWORD: "miasuperpassword"
+      AUTOSSH_GATETIME: "0"
+      AUTOSSH_POLL: "30"
+      AUTOSSH_MAXSTART: "-1"
+      AUTOSSH_LOGLEVEL: "6"
+      AUTOSSH_LOGFILE: /dev/stderr
+    volumes:
+      - /etc/sish-tunnel/known_hosts:/keys/known_hosts:ro
+    command: >-
+      -n -T -p 443 -l barca1
+      -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/root/.ssh/known_hosts
+      -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
+      -o ExitOnForwardFailure=yes -o ControlMaster=no -o ControlPath=none
+      -R barca1:80:localhost:8080
+      -R 45001:localhost:5432
+      -R barca1-ssh:22:localhost:22
+      sish.adiprint.it
+```
+
+Con `docker run` basta `-e SISH_PASSWORD='miasuperpassword'` al posto del volume della chiave.
+
+| Nota | Dettaglio |
+|---|---|
+| Caratteri speciali | In Compose `$` va scritto `$$` (interpolazione). Con `docker run` usa le virgolette singole. |
+| Dove è visibile | **Non** in `ps` (è una variabile d'ambiente, non un argomento). È visibile in `docker inspect` e nel file compose: proteggilo con `chmod 600`, oppure usa `SISH_PASSWORD: ${SISH_PASSWORD}` con il valore in un file `.env` accanto al compose. |
+| Password sbagliata | `Permission denied (password)` nei log e autossh riprova in ciclo, sempre più distanziato fino a 30 s. Il container resta su. |
+| Sicurezza | La password è unica per tutte le navi: chi la conosce può occupare qualsiasi nome ([§2.4](#24-note-di-sicurezza-e-manutenzione)). Meglio una chiave per nave. |
+
+Verificato su un sish locale con password: tunnel attivo con il `command` contenente ancora
+`BatchMode=yes` e `-i`, riconnessione dopo un restart del server, password sbagliata in ciclo
+senza crash, modalità chiave invariata, uscita 66 senza chiave né password.
+
+### 7.8 Operatività
 
 ```bash
 docker logs -f sish-barca1                 # URL e avvisi di sish, ssh, autossh
