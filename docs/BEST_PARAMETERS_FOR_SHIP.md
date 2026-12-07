@@ -162,7 +162,7 @@ più lunga dopo un cambio di IP.
 | `--idle-connection` | `false` | Il default è `true` con `idle-connection-timeout=5s`: chiuderebbe le connessioni nel tunnel ferme da 5 s, per esempio una sessione SSH via alias lasciata aperta. |
 | `--cleanup-unbound` | `false` | Con `true` sish chiude dopo 5 s le connessioni che non hanno ancora chiesto forward. Su link lenti le richieste possono arrivare tardi e la connessione verrebbe chiusa senza motivo. |
 | `--ping-client` | `true` | È l'unico modo con cui il server libera i nomi di una sessione morta. |
-| `--log-to-client` | attivo | Con una sessione (`-n -T` o `-t`) URL assegnato, avvisi e connessioni arrivano al client, quindi nel journal o in `docker logs` ([§4.4](#44-log-cosa-si-vede)). Con `-N` non bloccano nulla: dopo 2 s sish svuota da solo la coda dei messaggi (`sshmuxer/handle.go:66-73`). |
+| `--log-to-client` | attivo | Con una sessione (`-n -T` o `-t`) URL assegnato, avvisi e connessioni arrivano al client, quindi nel journal o in `docker logs` ([§4.4](#44-log-cosa-si-vede)). Con `-N`, a regime, non bloccano nulla: dopo 2 s sish svuota da solo la coda dei messaggi (`sshmuxer/handle.go`). Su v4.1.2 nei primi 2 s un messaggio può fermare il traffico (B-03, B-28); nel fork i log verso il client non bloccano mai il traffico. |
 | `--verify-ssl` | `false` | Serve per i forward `-R nome:443:…` verso backend TLS con certificato self-signed. |
 | `--https`, `--https-address`, `/ssl` | invariati | Il TLS pubblico lo termina nginx (→ sish `:80`). `--https=true` fa mostrare ai client URL `https://`. |
 | `--http-trusted-proxies` | `172.29.0.0/16` | Fa usare a sish `X-Forwarded-For` di nginx per l'IP reale dei visitatori. |
@@ -199,6 +199,28 @@ docker logs -f sish                                    # verifica
 
 Il riavvio fa cadere tutti i tunnel. Le navi già configurate come in questo documento
 rientrano entro circa 30 s.
+
+### 2.6 Parametri nuovi o cambiati nel fork
+
+Valgono solo per un'immagine costruita da questo fork, dopo i fix di
+`BUG_ASSESSMENT_07122026.md`. Il server di produzione (v4.1.2) non li conosce: un
+flag sconosciuto blocca l'avvio, quindi vanno aggiunti al §2.1 solo insieme al cambio di immagine.
+
+| Parametro | Default | Note per le navi |
+|---|---|---|
+| `--cleanup-unauthed-timeout` | `30s` (prima `5s`) | Copre handshake **e** autenticazione. 5 s erano pochi con RTT alti e perdite. |
+| `--ping-client-timeout` | `5s` | Ora conta qualsiasi dato ricevuto dal client, non solo la risposta al keepalive: un link lento ma attivo non viene più chiuso. La regola `T_server ≤ T_client` resta. |
+| `--session-options-timeout` | `1s` | Quanto un forward aspetta le opzioni `exec` (`tcp-alias`, `sni-proxy`…). Su link con RTT > 500 ms conviene `3s`. |
+| `--shutdown-timeout` | `5s` | Su SIGTERM (`docker stop`) sish avvisa i client e chiude i forward in ordine. Tenerlo sotto il `--time` di `docker stop` (10 s). |
+| `--revoke-removed-keys` | `true` | Togliere una chiave da `pubkeys/` chiude entro ~2 s le connessioni che l'hanno usata. |
+| `--require-host-key` | `false` | Con `true` sish non parte se manca `keys/ssh_key` invece di generarne una nuova, che farebbe rifiutare il server a tutte le navi (`accept-new`). Consigliato in produzione. |
+| `--verify-dns-timeout` | `2s` | Limite al lookup TXT di `--verify-dns`. |
+| `--http-backend-idle-timeout` | `4s` | Connessioni inattive verso il backend HTTP di un tunnel; sotto il keep-alive del backend. |
+| `--http-backend-response-header-timeout` | `0` | `0` = attende finché il visitatore rinuncia. |
+| `--http-backend-max-conns` | `0` | Limite di canali SSH contemporanei verso un backend HTTP. `0` = nessun limite. |
+| `--service-console-redact-headers` | `Authorization,…,Set-Cookie` | La console non mostra le credenziali dei visitatori. |
+| `--service-console-max-content-length` | `1048576` | `-1` registra corpi interi fino a 64 MiB; oltre, il corpo passa senza essere registrato. |
+| `--config-watch` | `false` | Il file di config non viene più riletto da solo. Un file passato con `--config` e illeggibile ora blocca l'avvio. |
 
 ---
 
@@ -252,7 +274,7 @@ Esempio di assegnazione delle porte TCP (sono solo 5 per tutta la flotta):
 | `-t` / `RequestTTY` | solo modalità A | Ctrl+C arriva a sish come byte `0x03`: sish chiude e autossh riconnette. |
 | `TCPKeepAlive` | default (`yes`) | Keepalive del kernel (~2 h), irrilevante. Il rilevamento vero lo fa `ServerAlive*`. |
 | `AddressFamily` | default | `sish.adiprint.it` ha solo IPv4 (A `87.106.245.229`, nessun AAAA). Se in futuro si aggiunge un AAAA e l'IPv6 di Starlink è instabile, usa `AddressFamily inet`. |
-| `Compression` | default (`no`) | La banda di Starlink e 5G basta; inoltre comprimerebbe due volte il traffico SSH-in-SSH. `yes` solo su link molto lenti con HTTP testuale. |
+| `Compression` | default (`no`) | Non ha effetto: il server SSH di sish (x/crypto) offre solo `none`, quindi `yes` viene negoziato a `none`. |
 
 ### 4.2 Variabili autossh
 
@@ -751,6 +773,7 @@ docker load < sish-client.tar.gz
 | `AUTOSSH_LOGFILE` | `/dev/stderr` | Log di autossh in `docker logs`; nel container non c'è syslog. |
 | `SSH_KEY_FILE` | `/keys/id` | Dove l'entrypoint cerca la chiave montata. Ignorata se `SISH_PASSWORD` è impostata. |
 | `SISH_PASSWORD` | (vuota) | Se impostata, autenticazione a password al posto della chiave ([§7.7](#77-autenticazione-con-password-sish_password)). |
+| `SISH_PASSWORD_FILE` | (vuota) | Path di un file montato che contiene la password (prima riga). Ha la precedenza su `SISH_PASSWORD` e non espone la password in `docker inspect`. Se è impostata ma il file non è leggibile, il container esce con 66. |
 | `SSH_KNOWN_HOSTS_FILE` | `/keys/known_hosts` | `known_hosts` fissato, facoltativo ma consigliato. Se manca la chiave host viene accettata al primo avvio e il log lo segnala. |
 
 ### 7.4 Volumi e rete
@@ -915,7 +938,7 @@ Con `docker run` basta `-e SISH_PASSWORD='miasuperpassword'` al posto del volume
 | Nota | Dettaglio |
 |---|---|
 | Caratteri speciali | In Compose `$` va scritto `$$` (interpolazione). Con `docker run` usa le virgolette singole. |
-| Dove è visibile | **Non** in `ps` (è una variabile d'ambiente, non un argomento). È visibile in `docker inspect` e nel file compose: proteggilo con `chmod 600`, oppure usa `SISH_PASSWORD: ${SISH_PASSWORD}` con il valore in un file `.env` accanto al compose. |
+| Dove è visibile | **Non** in `ps` (è una variabile d'ambiente, non un argomento). È visibile in `docker inspect`, in `/proc/1/environ` e nel file compose. Meglio `SISH_PASSWORD_FILE` con un file montato in sola lettura (`-v …/password:/keys/password:ro -e SISH_PASSWORD_FILE=/keys/password`, oppure un secret di Compose). In alternativa proteggi il compose con `chmod 600`, oppure usa `SISH_PASSWORD: ${SISH_PASSWORD}` con il valore in un file `.env` accanto al compose. |
 | Password sbagliata | `Permission denied (password)` nei log e autossh riprova in ciclo, sempre più distanziato fino a 30 s. Il container resta su. |
 | Sicurezza | La password è unica per tutte le navi: chi la conosce può occupare qualsiasi nome ([§2.4](#24-note-di-sicurezza-e-manutenzione)). Meglio una chiave per nave. |
 
