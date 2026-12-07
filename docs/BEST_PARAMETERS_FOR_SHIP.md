@@ -1253,3 +1253,135 @@ Note comuni a 10.6 e 10.7:
   fissato (`- …/known_hosts:/keys/known_hosts:ro`) e usa `-o UserKnownHostsFile=/root/.ssh/known_hosts`.
 - Avvio e controllo: `docker compose up -d`, poi `docker compose logs -f`, poi
   `curl -I https://nginx.sish.adiprint.it`.
+
+### 10.8 Nave con systemd + `sshpass` (password in chiaro, senza autossh)
+
+Configurazione in produzione sulle navi Seastream (`sish.seastream.it`): alias SSH
+`streambox-archimede-ssh:2222` → `sshd` locale. Nessun autossh: le riconnessioni le gestisce
+**systemd**, che riesegue lo script a ogni uscita di `ssh`. Autenticazione con la password
+del server (`--authentication-password`), scritta in chiaro nello script.
+
+Percorso lato server: `nave → :443 nginx stream (ssl_preread) → sish :2222`.
+
+**Script** `/usr/local/bin/sish-tunnel.sh` (`chmod 700`, owner root):
+
+```bash
+#!/bin/bash
+
+# Check if sshpass is installed
+if ! command -v sshpass &> /dev/null
+then
+    echo "sshpass could not be found, please install it to proceed."
+    exit 1
+fi
+
+SISH_PASSWORD="${SISH_PASSWORD:-aaaaaaaaaaaaaaaaaa}"
+SISH_REMOTE_SERVER="${SISH_REMOTE_SERVER:-sish.seastream.it}"
+SISH_REMOTE_PORT="${SISH_REMOTE_PORT:-443}"
+SISH_USER="${SISH_USER:-streambox-archimede}"
+
+SISH_TCP_ALIAS="streambox-archimede-ssh:2222"
+SISH_LOCAL_FORWARD="localhost:22"
+
+exec sshpass -p "${SISH_PASSWORD}" ssh -n -T -p "${SISH_REMOTE_PORT}" \
+    -l "${SISH_USER}" \
+    -o PreferredAuthentications=password \
+    -o PubkeyAuthentication=no \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -o LogLevel=ERROR \
+    -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=4 \
+    -o ConnectTimeout=30 \
+    -o ExitOnForwardFailure=yes \
+    -o ControlMaster=no \
+    -o ControlPath=none \
+    -R "${SISH_TCP_ALIAS}:${SISH_LOCAL_FORWARD}" "${SISH_REMOTE_SERVER}"
+```
+
+**Unit** `/etc/systemd/system/sish-tunnel.service`:
+
+```ini
+[Unit]
+Description=sish tunnel (streambox-archimede)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sish-tunnel.sh
+Restart=always
+RestartSec=10
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now sish-tunnel.service
+journalctl -u sish-tunnel.service -f      # messaggi di sish e di ssh
+```
+
+| Elemento | Perché |
+|---|---|
+| `exec` | `sshpass`/`ssh` sostituiscono bash: systemd segnala e misura direttamente ssh. |
+| `sshpass -p` senza autossh | Ogni riconnessione è un nuovo avvio dello script, quindi la password arriva sempre. Il problema di [§10.5](#105-nave-accesso-con-password-file-pass--script-askpass) (`sshpass autossh …` la fornisce solo la prima volta) qui non esiste. |
+| `-n -T` | Sessione senza pty, stdin da `/dev/null`: niente `Pseudo-terminal will not be allocated…`, e URL/avvisi di sish finiscono nel journal ([§4.4](#44-log-cosa-si-vede)). |
+| `-l streambox-archimede` | Con la password sish non verifica l'utente, ma lo mostra in console e nei log. Senza, sarebbe l'utente locale (es. `root`) per tutte le navi. |
+| `PreferredAuthentications=password`, `PubkeyAuthentication=no` | Va dritto alla password, senza provare le chiavi di `~/.ssh`. |
+| `NumberOfPasswordPrompts` | Non serve: con password sbagliata `sshpass` vede il secondo prompt ed esce con codice 5; systemd riprova. |
+| `StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null` | Scelta consapevole: nessuna gestione di `known_hosts` sulle navi. Rischio sotto. |
+| `LogLevel=ERROR` | Con `/dev/null` ssh stamperebbe `Warning: Permanently added …` a ogni riconnessione. |
+| `ServerAliveInterval=15`, `ServerAliveCountMax=4` | Link morto rilevato in 60-75 s, dopo la finestra del server (`ping-client 10s/50s`, ~60 s): alla riconnessione l'alias è già libero ([§1.2](#12-le-tre-regole)). |
+| `ConnectTimeout=30` | Un SYN verso un buco nero non resta appeso ~2 min. |
+| `ExitOnForwardFailure=yes` | Alias ancora occupato dalla sessione morta → ssh esce → systemd riprova. |
+| `-R streambox-archimede-ssh:2222:localhost:22` | Alias automatico (nome + porta ≠ 80/443), non serve `tcp-alias=true` ([§3](#3-tipi-di-forward)). |
+| `Restart=always`, `RestartSec=10` | Sostituisce autossh: ripartenza 10 s dopo ogni uscita (link caduto, alias occupato, password errata). Su link a consumo si può alzare a 20-30. |
+| `StartLimitIntervalSec=0` | In `[Unit]`: systemd non si arrende mai (`start-limit-hit`). |
+| `network-online.target` | Al boot prova ad aspettare la rete; se non arriva, `Restart=always` continua a provare. |
+
+Comportamento atteso:
+
+- **Buco di rete / cambio IP**: ssh esce dopo 60-75 s (`Timeout, server … not responding`),
+  systemd riparte dopo 10 s. Se il server non ha ancora liberato l'alias, ssh esce con
+  `remote port forwarding failed` e il giro si ripete finché il nome è libero.
+- **Restart di sish**: ssh esce subito, ripartenza dopo 10 s.
+
+Accesso alla nave dal PC, come in [§10.4](#104-pc-accesso-diretto-con-proxyjump-senza-102-e-103):
+
+```bash
+ssh -J utente@sish.seastream.it:443 -p 2222 utente-nave@streambox-archimede-ssh
+```
+
+> ⚠️ **Sicurezza.** La password è unica per tutta la flotta e sta in chiaro nello script e,
+> per un istante, negli argomenti di `sshpass` (visibile in `ps`). Con
+> `StrictHostKeyChecking=no` il client non verifica il server: chi riuscisse a impersonare
+> `sish.seastream.it` (DNS falsato, rete della nave compromessa) riceverebbe la password e
+> potrebbe occupare qualsiasi nome. Mitigazioni, in ordine di efficacia: chiave per nave
+> ([§6.1](#61-preparazione-una-volta-per-nave)); `known_hosts` fissato
+> (`-o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/sish-tunnel/known_hosts`);
+> `sshpass -e` con `SSHPASS` in un `EnvironmentFile` `chmod 600` invece di `-p`.
+
+#### IP reale dei client nella console (lato server)
+
+Con nginx (stream su `:443` + http su `:4443`) e sish entrambi in Docker, sish vede tutte le
+connessioni arrivare dal gateway del bridge Docker (`172.17.0.1`), non dagli IP reali. Due
+percorsi, due fix:
+
+| Percorso | IP perso perché | Fix sish |
+|---|---|---|
+| SSH: `nave → nginx stream :443 (proxy_protocol on) → host:2222 → sish` | nginx manda l'header PROXY, ma sish non lo legge | `--proxy-protocol-listener=true` + `--proxy-protocol-trusted-upstreams="172.17.0.1/32"` |
+| HTTP: `browser → stream → nginx http :4443 → host:8080 → sish` | `X-Forwarded-For` arriva da `172.17.0.1`, fuori dai proxy fidati | `--http-trusted-proxies="172.17.0.1/32"` |
+
+- `172.17.0.1` è il gateway di `docker0` (l'host), non un container: non cambia finché non
+  si tocca `bip` in `/etc/docker/daemon.json`. Per renderlo esplicito: rete dedicata
+  `docker network create --subnet 172.30.0.0/24 --gateway 172.30.0.1 sish-net`, sish con
+  `--network sish-net` e `172.30.0.1/32` nei due flag.
+- Mai fidare l'intera `172.17.0.0/16`: ogni altro container sul bridge potrebbe falsificare l'IP.
+- `--proxy-protocol-policy=use` (default): le connessioni senza header (SSH diretto sulla
+  2222, HTTP da nginx) continuano a funzionare.
+- Verifica dell'IP visto da sish:
+  `sudo nsenter -t $(docker inspect -f '{{.State.Pid}}' sish) -n ss -tn state established`.
