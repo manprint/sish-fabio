@@ -289,7 +289,7 @@ func Start() {
 // handshake and wires up the per-connection goroutines (cleanup on close,
 // request/channel handling, unbound/deadline cleanup and keepalives). It is
 // split out of Start so the connection lifecycle can be exercised by tests.
-func handleConn(conn net.Conn, state *utils.State, sshConfig *ssh.ServerConfig) {
+func handleConn(conn net.Conn, state *utils.State, sshConfig *utils.SSHConfig) {
 	clientRemote, _, err := net.SplitHostPort(conn.RemoteAddr().String())
 
 	if err != nil || state.IPFilter.Blocked(clientRemote) {
@@ -343,7 +343,7 @@ func handleConn(conn net.Conn, state *utils.State, sshConfig *ssh.ServerConfig) 
 		"remoteAddr", conn.RemoteAddr().String(),
 	)
 
-	sshConn, chans, reqs, err := ssh.NewServerConn(lConn, sshConfig)
+	sshConn, chans, reqs, err := ssh.NewServerConn(lConn, sshConfig.ServerConfig)
 
 	// A timer that already fired has closed, or is closing, the connection.
 	if unauthedTimer != nil && !unauthedTimer.Stop() && err == nil {
@@ -368,10 +368,15 @@ func handleConn(conn net.Conn, state *utils.State, sshConfig *ssh.ServerConfig) 
 		return
 	}
 
+	algorithms := utils.NegotiatedAlgorithms(sshConn)
+
 	slog.Info(
 		"ssh connection established",
 		"remoteAddr", conn.RemoteAddr().String(),
 		"user", sshConn.User(),
+		"kex", algorithms.KeyExchange,
+		"hostKey", algorithms.HostKey,
+		"clientVersion", string(sshConn.ClientVersion()),
 	)
 
 	pubKeyFingerprint := ""
@@ -384,6 +389,7 @@ func handleConn(conn net.Conn, state *utils.State, sshConfig *ssh.ServerConfig) 
 
 	holderConn := &utils.SSHConnection{
 		SSHConn:     sshConn,
+		HostKeys:    sshConfig.HostKeys,
 		Listeners:   syncmap.New[string, net.Listener](),
 		Closed:      &sync.Once{},
 		Close:       make(chan bool),
@@ -417,6 +423,13 @@ func handleConn(conn net.Conn, state *utils.State, sshConfig *ssh.ServerConfig) 
 
 	go handleRequests(reqs, holderConn, state)
 	go handleChannels(chans, holderConn, state)
+
+	if err := holderConn.HostKeys.Announce(sshConn); err != nil {
+		slog.Debug(
+			"error announcing host keys",
+			"err", err,
+		)
+	}
 
 	go func() {
 		select {
